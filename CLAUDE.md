@@ -6,8 +6,9 @@ Windows desktop app (Python/Tkinter + paramiko), UI in Polish. One source file: 
 ## Zasady pracy z użytkownikiem
 
 - Rozmowa i komunikaty UI po polsku.
-- **Wersja** (`APP_VERSION`, schemat `a.bb.x`): `a` tylko na wyraźną prośbę; `bb` (2 cyfry) — kilka
-  istotnych zmian; `x` — drobne poprawki. Podnoś wersję przy każdej zmianie kodu. Wersja jest w tytule
+- **Przed rozpoczęciem pracy** (przed pierwszą zmianą w kodzie) pobierz zmiany z GitHuba: `git pull`.
+- **Wersja** (`APP_VERSION`, schemat `A.BB`, np. `1.10`): `A` tylko na wyraźną prośbę; `BB` (2 cyfry) —
+  podnoś o 1 przy każdej zmianie kodu. Wersja jest w tytule
   okna i pierwszej linii logu.
 - Użytkownik testuje GUI sam i zgłasza uwagi; zmiany wyglądu nie da się zweryfikować bez Tk.
 - Nowych funkcji nie dodawaj bez prośby. Przy niejasnych zmianach UI trzymaj się ostatnich instrukcji

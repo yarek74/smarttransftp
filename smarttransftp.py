@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.09.0"  # a.bb.x: a - główna (tylko na życzenie), bb - istotne zmiany, x - drobne poprawki
+APP_VERSION = "1.10"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -996,6 +996,8 @@ def run_gui():
         style.configure("TSeparator", background=P["BORDER"])
         style.configure("TScrollbar", background=P["BTN"], troughcolor=P["BG"],
                         arrowcolor=P["FG"], bordercolor=P["BG"])
+        style.configure("Treeview", background=P["CARD"], fieldbackground=P["CARD"],
+                        foreground=P["FG"], rowheight=22, bordercolor=P["BORDER"])
         style.configure("Muted.TLabel", foreground=P["MUTED"])
         style.configure("Small.TButton", padding=(7, 1), font=("Segoe UI", 9))
         style.configure("Icon.TButton", font=("Segoe UI Symbol", 13), padding=(8, 1))
@@ -1237,12 +1239,50 @@ def run_gui():
         body = ttk.Frame(box)
         body.grid(row=2, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
 
-        loc = ttk.Frame(body)
+        loc =ttk.Frame(body)
         loc.columnconfigure(1, weight=1)
         ttk.Label(loc, text="Katalog").grid(row=0, column=0, sticky="w", padx=(0, 6))
         ttk.Entry(loc, textvariable=v["local_dir"]).grid(row=0, column=1, sticky="ew")
         ttk.Button(loc, text="Wybierz...", command=lambda: browse_local(role)).grid(row=0, column=2, padx=(4, 0))
+
+        # podgląd zawartości wybranego katalogu (tylko do odczytu)
+        pv = ttk.Frame(loc)
+        pv.grid(row=1, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
+        loc.rowconfigure(1, weight=1)
+        pv_sb = ttk.Scrollbar(pv)
+        pv_sb.pack(side="right", fill="y")
+        pv_tree = ttk.Treeview(pv, show="tree", selectmode="none", height=5, yscrollcommand=pv_sb.set)
+        pv_tree.pack(side="left", fill="both", expand=True)
+        pv_sb.config(command=pv_tree.yview)
+
+        def refresh_preview(*_):
+            pv_tree.delete(*pv_tree.get_children())
+            d = v["local_dir"].get().strip()
+            if not d:
+                return
+            try:
+                with os.scandir(d) as it:
+                    items = sorted(it, key=lambda e: (not e.is_dir(), e.name.lower()))
+            except OSError:
+                pv_tree.insert("", "end", text="(katalog niedostępny)")
+                return
+            if not items:
+                pv_tree.insert("", "end", text="(katalog pusty)")
+            for e in items[:1000]:
+                pv_tree.insert("", "end", text=("📁  " if e.is_dir() else "📄  ") + e.name)
+            if len(items) > 1000:
+                pv_tree.insert("", "end", text=f"… i {len(items) - 1000} więcej")
+
+        pv_job = {}
+
+        def schedule_preview(*_):
+            if pv_job.get("id"):
+                root.after_cancel(pv_job["id"])
+            pv_job["id"] = root.after(400, refresh_preview)
+        v["local_dir"].trace_add("write", schedule_preview)
+        refresh_preview()
 
         srv = ttk.Frame(body)
         srv.columnconfigure(1, weight=1)
@@ -1314,7 +1354,7 @@ def run_gui():
         def refresh(*_):
             if v["type"].get() == "local":
                 srv.grid_remove()
-                loc.grid(row=0, column=0, sticky="new")
+                loc.grid(row=0, column=0, sticky="nsew")
                 if gear:
                     gear.pack_forget()
             else:

@@ -1,0 +1,95 @@
+# CLAUDE.md — SmartTransFTP
+
+Windows desktop app (Python/Tkinter + paramiko), UI in Polish. One source file: `smarttransftp.py`
+(~2400 lines). Packaged with PyInstaller (`build_exe.bat`). Previously named "transFTP".
+
+## Zasady pracy z użytkownikiem
+
+- Rozmowa i komunikaty UI po polsku.
+- **Wersja** (`APP_VERSION`, schemat `a.bb.x`): `a` tylko na wyraźną prośbę; `bb` (2 cyfry) — kilka
+  istotnych zmian; `x` — drobne poprawki. Podnoś wersję przy każdej zmianie kodu. Wersja jest w tytule
+  okna i pierwszej linii logu.
+- Użytkownik testuje GUI sam i zgłasza uwagi; zmiany wyglądu nie da się zweryfikować bez Tk.
+- Nowych funkcji nie dodawaj bez prośby. Przy niejasnych zmianach UI trzymaj się ostatnich instrukcji
+  (historia próśb o układ była długa — patrz „Decyzje UI”).
+
+## Struktura kodu (`smarttransftp.py`)
+
+Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy` → ustawienia/motywy → `run_gui()`.
+
+**Stałe/konfiguracja**
+- `APP_NAME`, `OLD_APP_NAME`, `APP_VERSION`, `CONFIG_DIR/FILE`, `SETTINGS_FILE`; migracja katalogu starej nazwy (`shutil.copytree`).
+- `EP_KEYS = (type, local_dir, host, port, user, key_file, remote_dir, proto)`; `PROTOS`, `PROTO_PORT`.
+- `default_ep`, `normalize_cfg` (obsługuje też stary format jednego serwera), `load_configs/save_configs`.
+- `get_password/set_password` — keyring, usługa `SmartTransFTP:<name>:<role>`, fallback do `transFTP:...`.
+- Format konfiguracji w `configs.json`:
+  `{"source": ep, "target": ep, "exclude": "maski, po, przecinku", "exclude_dirs": ["rel/path"],
+  "advanced": {"file_mode": "660", "dir_mode": "770", "preserve": false}}`; `ep.type` ∈ `local|server`,
+  `ep.proto` ∈ `sftp|ftp|ftps|ftps_nv`.
+
+**Połączenia**
+- `open_ssh(ep, password, timeout)` — dla `is_ftp(ep)` zwraca `FtpClient`, inaczej `paramiko.SSHClient`
+  (hasło, potem fallback keyboard-interactive `_connect_interactive`; `banner_timeout/auth_timeout` ≥ 60 s).
+- `FtpClient` + `FtpSftp` — adapter FTP/FTPS (ftplib) z interfejsem zbliżonym do paramiko (`open_sftp()`,
+  `listdir_attr`, `stat`, `put`, `get`, `mkdir`, `remove`, `chmod`=`SITE CHMOD`, `normalize`); `exec_command`
+  rzuca `FtpNoExec` z tekstem „Administratively prohibited”, więc cały kod ścieżki „bez exec” działa bez zmian.
+  Atrybut `no_exec = True` — `deploy` wysyła wtedy pliki od razu pojedynczo.
+- `Conn` — połączenie z automatycznym ponownym łączeniem (`_call`), jednym buforowanym kanałem SFTP (`sftp()`),
+  `can_exec()`, `is_dir()`, `exec_stdin()`. `_KeepSftp` — nakładka z pustym `close()` (patrz pułapki).
+- `describe_ssh_error(e)` — tłumaczy wyjątki na polskie komunikaty. `exec_blocked(e)`, `is_session_dead(e)`.
+
+**Archiwa i transfer**
+- `make_zip` (źródło lokalne), `pull_remote_archive` (tar przez SSH; bez exec → `pull_sftp_archive`),
+  `archive_listing`, `extract_local`, `upload_via_sftp` (tryb awaryjny: pliki pojedynczo + chmod),
+  `confirm_overwrite` + `Cancelled`, `ExtractError`.
+- `deploy(cfg, passwords, log, progress, ask)` — główny przepływ. `ask(text, **kw)` łączy wątek roboczy z GUI
+  (kolejka `msgs` + `threading.Event`); kw `danger=True` pokazuje głośne okno nadpisania.
+  Przepływ celu SSH: sprawdź katalog → `confirm_overwrite` → wyślij archiwum → rozpakuj (`unzip`/`python3 -m zipfile`/`tar`)
+  → `chmod` przez `xargs`; przy `ExtractError`/`exec_blocked` dwa pytania (wysłać pojedynczo? zostawić archiwum?).
+
+**GUI (`run_gui()`)** — wszystko w jednej funkcji z domknięciami.
+- Zmienne: `V[role][key]` (`tk.StringVar`) dla `role` ∈ `source|target`.
+- `build_panel(parent, role, title)` — ramka serwera/dysku; po prawej od źródła slot „Pomiń” (`holders["skip"]`).
+  Protokół: Combobox → `v["proto"]`; `proto_changed` zmienia port domyślny (21/22), `refresh_proto` chowa pole klucza dla FTP.
+- Sprawdzanie danych: `schedule_check` → `run_check` (wątek) → kolejka `msgs` (`"check"`); kolorowa ramka `paint_cred`
+  widoczna tylko dla stanu `bad`/`checking`.
+- Przeglądanie katalogów: `browse_remote`, `pick_exclude_dirs` (Treeview), `pick_excludes` (maski),
+  `make_chip_group` (przyciski z ✕ + „Dodaj”).
+- `pump()` — odbiera `msgs` (`log`, `progress`, `ask`, `check`, `done`). `ProgressButton` ma stan `done` („✔ ZAKOŃCZONO TRANSFER”).
+- Motywy: `PALETTES` (jasny/ciemny), `apply_theme`, `settings.json`.
+- Minimalny rozmiar okna liczony przed `mainloop` (log ≥ 3 wiersze): `root.minsize(min(max(1100, reqwidth), screenwidth-40), reqheight)`.
+- Pomoc: `show_help()` — dopisuj tu opis nowych funkcji.
+
+## Pułapki / wiedza o serwerach
+
+- **home.pl (HomeSSH-v1.2, port 22222):** SFTP tak, kanał `exec` nie („Administratively prohibited”), tylko jeden kanał SFTP
+  na połączenie (stąd `_KeepSftp` i `Conn.sftp()` z cache), sesje bywają zrywane (auto-reconnect w `Conn._call`).
+- **iqhs.pl:** port 22 przyjmuje TCP, ale uzgadnianie SSH bywało wolne → limity 60 s; plan B: FTP/FTPS.
+- FTPS to tylko **jawny TLS** (AUTH TLS, port 21); niejawny (990) nie jest zaimplementowany. Certyfikaty
+  hostingów współdzielonych często nie pasują do nazwy hosta → wariant `ftps_nv`.
+- Katalog docelowy musi istnieć (program go nie zakłada).
+- `EP_KEYS + ("password",)` to krotka + krotka; `list(EP_KEYS) + ["password"]` — uważaj na typy.
+- Treeview: iid nie może zawierać NUL (dummy węzły mają sufiks `"\x1fd"`).
+- Style dla dynamicznych etykiet statusu muszą być wstępnie skonfigurowane (`f"{tag}.{sty}"`).
+
+## Decyzje UI (historia próśb użytkownika)
+
+- Sekcja „Pomiń” (pliki + katalogi, w osobnych ramkach) jest po prawej od źródła, w jednej ramce ze źródłem, rozdzielona linią.
+- Źródło i cel mają to samo tło (bez kolorowych odcieni); kolorowa ramka sprawdzania jest tylko dla stanów błąd/sprawdzanie.
+- Znacznik „ŹRÓDŁO” i pełnoszerokościowa ramka „Pomiń” zostały odrzucone.
+- Sekcja „Konfiguracje” w jednym wierszu (lista, nazwa, Zapisz / Zapisz jako… / Usuń).
+- Pole Logi nie może zniknąć przy zwężaniu okna.
+- Po udanym transferze przycisk = „ZAKOŃCZONO TRANSFER”; kliknięcie pyta o potwierdzenie powtórzenia.
+- Niepusty katalog docelowy: głośne, rzucające się w oczy ostrzeżenie z potwierdzeniem.
+
+## Testowanie
+
+- W środowisku bez Tk/paramiko sprawdzano tylko składnię (`python -c "import ast; ast.parse(open('smarttransftp.py', encoding='utf-8').read())"`).
+- Logikę testowano atrapami; `tests/test_ftp_mock.py` stawia lokalny serwer FTP i sprawdza `FtpClient`/`deploy`
+  (atrapuje `paramiko` i `tkinter`, więc działa bez nich): `python tests/test_ftp_mock.py`.
+- Na Windowsie: `python smarttransftp.py`, a po zmianach `build_exe.bat` i test exe.
+
+## Pomysły na rozwój (nie zlecone)
+
+- Podział pliku na moduły (`core`, `ftp`, `gui`) i testy jednostkowe `deploy`.
+- Niejawny FTPS (990), logowanie agentem SSH, anulowanie trwającego transferu, tryb „tylko zmienione pliki”.

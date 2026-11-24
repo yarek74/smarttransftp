@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.08.0"  # a.bb.x: a - główna (tylko na życzenie), bb - istotne zmiany, x - drobne poprawki
+APP_VERSION = "1.09.0"  # a.bb.x: a - główna (tylko na życzenie), bb - istotne zmiany, x - drobne poprawki
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -36,7 +36,7 @@ if not CONFIG_DIR.exists() and _OLD_DIR.is_dir():  # jednorazowe przeniesienie k
         pass
 FILE_MODE = "660"  # pliki na serwerze docelowym
 DIR_MODE = "770"   # katalogi na serwerze docelowym
-DEFAULT_ADV = {"file_mode": FILE_MODE, "dir_mode": DIR_MODE, "preserve": False}
+DEFAULT_ADV = {"file_mode": FILE_MODE, "dir_mode": DIR_MODE, "preserve": False, "pack": True}
 DEFAULT_EXCLUDE = ".git, .gitignore, .DS_Store, Thumbs.db, node_modules"
 ROLES = ("source", "target")
 OKC, BADC, CHKC = "#22c55e", "#ef4444", "#f59e0b"  # stan sprawdzania serwera
@@ -726,6 +726,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
     file_mode = adv["file_mode"] if valid_mode(adv["file_mode"]) else FILE_MODE
     dir_mode = adv["dir_mode"] if valid_mode(adv["dir_mode"]) else DIR_MODE
     preserve = bool(adv.get("preserve")) and src["type"] == "server" and dst["type"] == "server"
+    pack = bool(adv.get("pack", True))  # False: pliki na serwer docelowy idą pojedynczo
     if src["type"] == "local" and dst["type"] == "local" and \
             os.path.abspath(src["local_dir"]) == os.path.abspath(dst["local_dir"]):
         raise ValueError("Nie można skopiować w to samo miejsce: źródło i cel są identyczne.")
@@ -780,9 +781,16 @@ def deploy(cfg, passwords, log, progress, ask=None):
                     f"Katalog na serwerze nie istnieje: {remote_dir}. "
                     "Utwórz go najpierw na serwerze lub popraw ścieżkę.")
             confirm_overwrite(ask, log, f"{dst['host']}:{remote_dir}", conn.sftp().listdir(remote_dir))
-            if getattr(conn.client, "no_exec", False):
-                stage["v"] = "wysyłanie plików (FTP)"
-                log("FTP nie pozwala rozpakować archiwum na serwerze - wysyłam pliki pojedynczo...")
+            if getattr(conn.client, "no_exec", False) or not pack:
+                if getattr(conn.client, "no_exec", False):
+                    stage["v"] = "wysyłanie plików (FTP)"
+                    log("FTP nie pozwala rozpakować archiwum na serwerze - wysyłam pliki pojedynczo...")
+                else:
+                    stage["v"] = "wysyłanie plików (SFTP)"
+                    log("Wysyłam pliki pojedynczo (bez pakowania na serwer)...")
+                    if preserve:
+                        log("Uwaga: przy wysyłaniu pojedynczym nie zachowuję atrybutów ze źródła - "
+                            f"ustawiam pliki {file_mode}, katalogi {dir_mode}.")
                 upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress)
             else:
                 remote_arc = None
@@ -941,7 +949,7 @@ def run_gui():
     excl_var = tk.StringVar(value=DEFAULT_EXCLUDE)
     dirs_var = tk.StringVar(value="")  # katalogi do pominięcia - ścieżki względne rozdzielone znakiem nowej linii
     adv = {"file_mode": tk.StringVar(value=FILE_MODE), "dir_mode": tk.StringVar(value=DIR_MODE),
-           "preserve": tk.StringVar(value="0")}
+           "preserve": tk.StringVar(value="0"), "pack": tk.StringVar(value="1")}
 
     # ----- motyw (jasny / ciemny) -----
     P = {}
@@ -1151,6 +1159,10 @@ def run_gui():
         para(("TRANSFERUJ", "b"), " jest aktywny, gdy dane źródła i celu są poprawne i nie wskazują "
              "tego samego miejsca. Katalog jest pakowany, archiwum przesyłane i rozpakowywane na miejscu. "
              "Postęp widać na przycisku, szczegóły w logach.")
+        para("Nad przyciskiem wybierasz sposób wysyłania na serwer docelowy: ", ("pakowane", "b"),
+             " (archiwum rozpakowywane na serwerze, szybciej) albo ", ("pojedyncze pliki", "b"),
+             " (bez rozpakowywania na serwerze - przydatne, gdy serwer na to nie pozwala). "
+             "FTP zawsze wysyła pliki pojedynczo. Wybór jest zapisywany w konfiguracji.")
 
         section("6", "Konfiguracje")
         para("Zestaw (źródło, cel, maski, atrybuty) zapisujesz pod nazwą przyciskiem ", ("Zapisz", "b"),
@@ -1680,8 +1692,18 @@ def run_gui():
             color = P["MUTED"] if (not self.enabled and not self.busy) else "#ffffff"
             self.create_text(w / 2, h / 2, text=text, fill=color, font=("Segoe UI", 13, "bold"))
 
-    send_btn = ProgressButton(frm, "TRANSFERUJ", lambda: send())
-    send_btn.grid(row=3, column=0, sticky="ew", pady=(10, 8))
+    send_box = ttk.Frame(frm)
+    send_box.grid(row=3, column=0, sticky="ew", pady=(10, 8))
+    send_box.columnconfigure(0, weight=1)
+    mode_row = ttk.Frame(send_box)
+    mode_row.grid(row=0, column=0, sticky="w", pady=(0, 6))
+    ttk.Label(mode_row, text="Sposób wysyłania na serwer docelowy:").pack(side="left")
+    ttk.Radiobutton(mode_row, text="pakowane (szybciej)", value="1",
+                    variable=adv["pack"]).pack(side="left", padx=(10, 0))
+    ttk.Radiobutton(mode_row, text="pojedyncze pliki", value="0",
+                    variable=adv["pack"]).pack(side="left", padx=(10, 0))
+    send_btn = ProgressButton(send_box, "TRANSFERUJ", lambda: send())
+    send_btn.grid(row=1, column=0, sticky="ew")
     themed.append(send_btn.redraw)
 
     # ----- logi -----
@@ -1721,7 +1743,8 @@ def run_gui():
                 "exclude_dirs": dirs_list(),
                 "advanced": {"file_mode": adv["file_mode"].get().strip(),
                              "dir_mode": adv["dir_mode"].get().strip(),
-                             "preserve": adv["preserve"].get() == "1"}}
+                             "preserve": adv["preserve"].get() == "1",
+                             "pack": adv["pack"].get() == "1"}}
 
     def apply_cfg(name, cfg):
         name_var.set(name)
@@ -1735,6 +1758,7 @@ def run_gui():
         adv["file_mode"].set(a["file_mode"])
         adv["dir_mode"].set(a["dir_mode"])
         adv["preserve"].set("1" if a["preserve"] else "0")
+        adv["pack"].set("1" if a["pack"] else "0")
 
     def browse_local(role):
         d = filedialog.askdirectory(title="Wskaż katalog")

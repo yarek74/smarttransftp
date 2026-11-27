@@ -1,5 +1,5 @@
 """Test klienta FTP na lokalnym, atrapowym serwerze (bez paramiko i tkinter)."""
-import sys, types, threading, socketserver, os, tempfile, re, importlib.util
+import calendar, time, sys, types, threading, socketserver, os, tempfile, re, importlib.util
 # atrapy brakujących modułów
 for m in ("paramiko","keyring"):
     sys.modules[m]=types.ModuleType(m)
@@ -36,6 +36,11 @@ class H(socketserver.StreamRequestHandler):
             elif c=="MKD": os.mkdir(real(a)); s.send("257 ok")
             elif c=="DELE": os.remove(real(a)); s.send("250 ok")
             elif c=="SITE": s.send("200 chmod"); m.CHM.append(a)
+            elif c=="MDTM":
+                r=real(a); s.send("213 "+time.strftime("%Y%m%d%H%M%S",time.gmtime(os.path.getmtime(r))) if os.path.isfile(r) else "550 no")
+            elif c=="MFMT":
+                st_,_,pth=a.partition(" "); t=calendar.timegm(time.strptime(st_,"%Y%m%d%H%M%S"))
+                os.utime(real(pth),(t,t)); s.send("213 Modify="+st_)
             elif c=="MLSD": s.send("500 no mlsd")
             elif c=="PASV":
                 pasv=__import__("socket").socket(); pasv.bind(("127.0.0.1",0)); pasv.listen(1)
@@ -76,6 +81,8 @@ src=tempfile.mkdtemp(); os.makedirs(src+"/d"); open(src+"/x.txt","w").write("X")
 arc=m.make_zip(src,[],logs.append,())
 files,dirs=m.archive_listing(arc)
 os.makedirs(ROOT+"/dst")
+OLD=981173107  # 2001-02-03, nieparzysta sekunda (ZIP by ją zaokrąglił)
+os.utime(src+"/x.txt",(OLD,OLD))
 m.upload_via_sftp(c,arc,"/dst",files,dirs,"770","660",logs.append,lambda p:None)
 print("dst:",sorted(os.path.relpath(os.path.join(r,f),ROOT+"/dst") for r,_,fs in os.walk(ROOT+"/dst") for f in fs), "chmod:",m.CHM[:2],len(m.CHM))
 c.close()
@@ -85,3 +92,10 @@ os.remove(ROOT+"/dst/x.txt")
 out=[]
 m.deploy(cfg,{"target":"good"},out.append,lambda p:None,lambda t,**k:True)
 print("\n".join(out[-6:])); print(os.path.exists(ROOT+"/dst/x.txt"))
+assert int(os.path.getmtime(ROOT+"/dst/x.txt"))==OLD, "dysk -> FTP: data nie zachowana"
+# FTP (LIST + MDTM) -> FTP: data przechodzi też przez źródło bez exec
+os.makedirs(ROOT+"/dst2")
+cfg2={**cfg,"source":{**ep,"remote_dir":"/dst"},"target":{**ep,"remote_dir":"/dst2"}}
+m.deploy(cfg2,{"source":"good","target":"good"},out.append,lambda p:None,lambda t,**k:True)
+assert int(os.path.getmtime(ROOT+"/dst2/x.txt"))==OLD, "FTP -> FTP: data nie zachowana"
+print("daty OK")

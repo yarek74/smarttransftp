@@ -3,6 +3,7 @@
 Wymaga: Python 3.9+, paramiko. Opcjonalnie keyring (zapis haseł w Windows Credential Manager).
 Katalogi docelowe muszą istnieć - aplikacja ich nie zakłada.
 """
+import calendar
 import fnmatch
 import ftplib
 import json
@@ -19,12 +20,13 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.10"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.11"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -177,12 +179,20 @@ class FtpNoExec(Exception):
 
 
 class _Attr:
-    def __init__(self, name, is_dir, size=0):
-        self.filename, self.st_size = name, size
+    def __init__(self, name, is_dir, size=0, mtime=None):
+        self.filename, self.st_size, self.st_mtime = name, size, mtime
         self.st_mode = (stat.S_IFDIR | 0o755) if is_dir else (stat.S_IFREG | 0o644)
 
 
 _LIST_RE = re.compile(r"^([\-dl])\S{9}\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$")
+
+
+def _ftp_time(text):
+    """Czas z MLSD/MDTM (RRRRMMDDggmmss[.ułamek], UTC) -> sekundy od epoki albo None."""
+    try:
+        return calendar.timegm(time.strptime(text.strip()[:14], "%Y%m%d%H%M%S"))
+    except ValueError:
+        return None
 
 
 class FtpSftp:
@@ -194,11 +204,12 @@ class FtpSftp:
     def listdir_attr(self, path):
         out = []
         try:
-            for name, f in self.ftp.mlsd(path, facts=["type", "size"]):
+            for name, f in self.ftp.mlsd(path, facts=["type", "size", "modify"]):
                 t = f.get("type", "").lower()
                 if t in ("cdir", "pdir") or name in (".", ".."):
                     continue
-                out.append(_Attr(name, t == "dir", int(f.get("size") or 0)))
+                out.append(_Attr(name, t == "dir", int(f.get("size") or 0),
+                                 _ftp_time(f.get("modify", ""))))
             return out
         except ftplib.error_perm:
             pass  # serwer nie zna MLSD - użyj LIST
@@ -237,6 +248,17 @@ class FtpSftp:
         if size is None:
             raise IOError(f"Brak pliku lub katalogu: {path}")
         return _Attr(path, False, size)
+
+    def mtime(self, path):
+        """Data modyfikacji przez MDTM; None, gdy serwer tego nie obsługuje."""
+        try:
+            return _ftp_time(self.ftp.sendcmd("MDTM " + path)[4:])
+        except ftplib.error_perm:
+            return None
+
+    def utime(self, path, times):
+        stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(times[1]))
+        self.ftp.voidcmd(f"MFMT {stamp} {path}")
 
     def normalize(self, path):
         return self.ftp.pwd() if path in (".", "") else path
@@ -422,7 +444,7 @@ def remote_isdir(client, path):
 
 
 # ---------- archiwa ----------
-def make_zip(local_dir, exclude_patterns, log, exclude_dirs=()):
+def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None):
     root = Path(local_dir)
     if not root.is_dir():
         raise ValueError(f"Katalog źródłowy nie istnieje: {local_dir}")
@@ -440,7 +462,10 @@ def make_zip(local_dir, exclude_patterns, log, exclude_dirs=()):
                 if any(fnmatch.fnmatch(fn, p) for p in exclude_patterns):
                     continue
                 full = Path(dirpath) / fn
-                zf.write(full, full.relative_to(root).as_posix())
+                name = full.relative_to(root).as_posix()
+                zf.write(full, name)
+                if mtimes is not None:
+                    mtimes[name] = full.stat().st_mtime
                 count += 1
     log(f"Spakowano {count} plików ({os.path.getsize(zip_path) / 1024:.0f} KB).")
     return zip_path
@@ -549,14 +574,14 @@ class Conn:
             pass
 
 
-def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=()):
+def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=(), mtimes=None):
     """Pakuje katalog na serwerze (tar.gz) i pobiera archiwum na dysk lokalny."""
     q = shlex.quote
     if not conn.is_dir(remote_dir):
         raise RuntimeError(f"Katalog źródłowy na serwerze nie istnieje: {remote_dir}")
     if not conn.can_exec():
         log("Serwer źródłowy nie pozwala na polecenia (tylko SFTP/FTP) - pobieram pliki pojedynczo...")
-        return pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs)
+        return pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs, mtimes)
     code, out, err = conn.run("mktemp /tmp/smarttransftp_XXXXXX.tgz")
     if code or not out.strip():
         raise RuntimeError(f"Nie można utworzyć pliku tymczasowego na serwerze: {err.strip()}")
@@ -585,10 +610,13 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
     return local
 
 
-def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress):
-    """Tryb awaryjny (serwer tylko-SFTP): wysyła pliki pojedynczo i ustawia atrybuty przez SFTP."""
+def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress,
+                    mtimes=None):
+    """Wysyła pliki pojedynczo; ustawia uprawnienia i daty modyfikacji ze źródła (mtimes)."""
     tmp = tempfile.mkdtemp(prefix="smarttransftp_x_")
     warned = {"v": False}
+    mtimes = mtimes or {}
+    dated, undated, date_error = 0, 0, None
 
     def chmod(sftp, path, mode):
         try:
@@ -612,14 +640,27 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
             rp = posixpath.join(remote_dir, f)
             sftp.put(os.path.join(tmp, *f.split("/")), rp)
             chmod(sftp, rp, file_mode)
+            if f in mtimes:
+                try:
+                    sftp.utime(rp, (int(mtimes[f]), int(mtimes[f])))
+                    dated += 1
+                except Exception as e:
+                    undated, date_error = undated + 1, date_error or e
+            else:
+                undated += 1
             progress(i / total * 100)
         sftp.close()
         log(f"Próba ustawienia uprawnień zakończona (pliki {file_mode}, katalogi {dir_mode}).")
+        if dated:
+            log(f"Zachowano daty modyfikacji plików źródłowych: {dated}.")
+        if undated:
+            why = f": {date_error}" if date_error else " (brak daty ze źródła)"
+            log(f"Uwaga - nie zachowano daty {undated} plików{why}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=()):
+def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=(), mtimes=None):
     """Źródło tylko-SFTP: pobiera pliki pojedynczo i pakuje je lokalnie do zip."""
     sftp = conn.sftp()
     tmp = tempfile.mkdtemp(prefix="smarttransftp_p_")
@@ -645,6 +686,12 @@ def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude
                         sftp.get(rp, lp)
                         zf.write(lp, rr)
                         os.remove(lp)
+                        if mtimes is not None:
+                            mt = a.st_mtime
+                            if mt is None and hasattr(sftp, "mtime"):  # FTP bez MLSD
+                                mt = sftp.mtime(rp)
+                            if mt is not None:
+                                mtimes[rr] = mt
                         count += 1
                         if count % 20 == 0:
                             log(f"Pobrano {count} plików...")
@@ -678,6 +725,12 @@ def archive_listing(path):
             files.append(n)
         dirs.update(str(p) for p in PurePosixPath(n).parents if str(p) != ".")
     return files, sorted(dirs)
+
+
+def tar_mtimes(path):
+    """Daty modyfikacji plików zapisane w archiwum tar.gz (czas bezwzględny, jak na źródle)."""
+    with tarfile.open(path) as tf:
+        return {posixpath.normpath(m.name): m.mtime for m in tf.getmembers() if m.isfile()}
 
 
 def extract_local(archive, dest):
@@ -736,6 +789,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
         raise ValueError("Nie można skopiować w to samo miejsce: źródło i cel są identyczne.")
 
     conns, archive = [], None
+    mtimes = {}  # ścieżka względna -> data modyfikacji pliku na źródle
     stage = {"v": "start"}
     try:
         # 1) źródło -> archiwum lokalne
@@ -744,7 +798,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
             log("Pakowanie plików...")
             if exdirs:
                 log("Pomijane katalogi: " + ", ".join(exdirs))
-            archive = make_zip(src["local_dir"], exclude, log, exdirs)
+            archive = make_zip(src["local_dir"], exclude, log, exdirs, mtimes)
         else:
             stage["v"] = "łączenie ze źródłem"
             log(f"Łączenie ze źródłem {src['host']}...")
@@ -754,7 +808,9 @@ def deploy(cfg, passwords, log, progress, ask=None):
             if exdirs:
                 log("Pomijane katalogi: " + ", ".join(exdirs))
             archive = pull_remote_archive(c, src["remote_dir"].rstrip("/") or "/", exclude, log,
-                                          progress, exdirs)
+                                          progress, exdirs, mtimes)
+            if tarfile.is_tarfile(archive) and not zipfile.is_zipfile(archive):
+                mtimes.update(tar_mtimes(archive))
         files, dirs = archive_listing(archive)
         log(f"Do przeniesienia: {len(files)} plików.")
 
@@ -789,9 +845,10 @@ def deploy(cfg, passwords, log, progress, ask=None):
                     stage["v"] = "wysyłanie plików (SFTP)"
                     log("Wysyłam pliki pojedynczo (bez pakowania na serwer)...")
                     if preserve:
-                        log("Uwaga: przy wysyłaniu pojedynczym nie zachowuję atrybutów ze źródła - "
+                        log("Uwaga: przy wysyłaniu pojedynczym nie zachowuję uprawnień ze źródła - "
                             f"ustawiam pliki {file_mode}, katalogi {dir_mode}.")
-                upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress)
+                upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress,
+                                mtimes)
             else:
                 remote_arc = None
                 try:
@@ -855,7 +912,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
                         stage["v"] = "wysyłanie plików (SFTP)"
                         log("Wysyłam pliki pojedynczo przez SFTP...")
                         upload_via_sftp(conn, archive, remote_dir, files, dirs,
-                                        dir_mode, file_mode, log, progress)
+                                        dir_mode, file_mode, log, progress, mtimes)
                     else:
                         keep = ask("Czy pozostawić archiwum na serwerze docelowym?\n\n"
                                    f"{remote_arc}\n\n"
@@ -1165,6 +1222,9 @@ def run_gui():
              " (archiwum rozpakowywane na serwerze, szybciej) albo ", ("pojedyncze pliki", "b"),
              " (bez rozpakowywania na serwerze - przydatne, gdy serwer na to nie pozwala). "
              "FTP zawsze wysyła pliki pojedynczo. Wybór jest zapisywany w konfiguracji.")
+        para("Przy wysyłaniu pojedynczych plików na serwer zachowywane są daty modyfikacji plików "
+             "źródłowych (nie katalogów). Jeśli serwer na to nie pozwala (np. FTP bez polecenia MFMT), "
+             "pliki są wysyłane normalnie, a w logach pojawia się ostrzeżenie.")
 
         section("6", "Konfiguracje")
         para("Zestaw (źródło, cel, maski, atrybuty) zapisujesz pod nazwą przyciskiem ", ("Zapisz", "b"),

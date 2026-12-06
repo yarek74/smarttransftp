@@ -99,3 +99,7 @@ cfg2={**cfg,"source":{**ep,"remote_dir":"/dst"},"target":{**ep,"remote_dir":"/ds
 m.deploy(cfg2,{"source":"good","target":"good"},out.append,lambda p:None,lambda t,**k:True)
 assert int(os.path.getmtime(ROOT+"/dst2/x.txt"))==OLD, "FTP -> FTP: data nie zachowana"
 print("daty OK")
+# hasło programu: tylko skrót, poprawne/niepoprawne
+rec=m.make_pw_record("tajne")
+assert "tajne" not in str(rec) and m.check_pw(rec,"tajne") and not m.check_pw(rec,"inne") and not m.check_pw({},"x")
+print("hasło OK")

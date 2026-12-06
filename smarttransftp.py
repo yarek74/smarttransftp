@@ -6,11 +6,14 @@ Katalogi docelowe muszą istnieć - aplikacja ich nie zakłada.
 import calendar
 import fnmatch
 import ftplib
+import hashlib
+import hmac
 import json
 import os
 import posixpath
 import queue
 import re
+import secrets
 import shutil
 import shlex
 import socket
@@ -26,7 +29,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.11"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.12"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -945,6 +948,25 @@ def load_settings():
         return {}
 
 
+# ---------- hasło programu (blokada wczytywania/zapisu konfiguracji i transferu) ----------
+MIN_PASSWORD = 4
+
+
+def make_pw_record(password):
+    """Zapisuje hasło wyłącznie jako skrót (PBKDF2-SHA256 z solą) - jawnego hasła nigdzie nie ma."""
+    salt = secrets.token_bytes(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return {"salt": salt.hex(), "hash": h.hex()}
+
+
+def check_pw(record, password):
+    try:
+        h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(record["salt"]), 200_000)
+        return hmac.compare_digest(h.hex(), record["hash"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def save_settings(settings):
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1103,16 +1125,61 @@ def run_gui():
     theme_btn = tk.Button(header, text="", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
                           padx=14, pady=6, cursor="hand2", command=lambda: toggle_theme())
     theme_btn.pack(side="right", padx=6, pady=10)
+    pw_btn = tk.Button(header, text="", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
+                       padx=14, pady=6, cursor="hand2", command=lambda: set_program_password())
+    pw_btn.pack(side="right", padx=6, pady=10)
 
     def paint_header():
         for w in (header, title_lbl, sub_lbl):
             w.configure(bg=P["HEAD"])
-        for b in (help_btn, theme_btn):
+        for b in (help_btn, theme_btn, pw_btn):
             b.configure(bg=P["HB_BG"], fg=P["HB_FG"], activebackground=P["HB_ACTIVE"],
                         activeforeground=P["HB_FG"], highlightthickness=0)
         theme_btn.configure(text="☾  Ciemny" if ui["mode"] == "light" else "☀  Jasny")
+        pw_btn.configure(text="🔒  Hasło" if settings.get("pw") else "🔓  Hasło")
 
     themed.append(paint_header)
+
+    def require_password(reason):
+        """True, gdy hasło programu nie jest ustawione albo użytkownik wpisał poprawne."""
+        rec = settings.get("pw")
+        if not rec:
+            return True
+        pw = simpledialog.askstring(APP_NAME, f"{reason}\n\nPodaj hasło:", show="*", parent=root)
+        if pw is None:
+            return False
+        if check_pw(rec, pw):
+            return True
+        messagebox.showwarning(APP_NAME, "Nieprawidłowe hasło.", parent=root)
+        return False
+
+    def set_program_password():
+        had = bool(settings.get("pw"))
+        if not require_password("Zmiana hasła programu."):
+            return
+        new = simpledialog.askstring(
+            APP_NAME, f"Nowe hasło (min. {MIN_PASSWORD} znaki).\n"
+            + ("Zostaw puste, aby usunąć zabezpieczenie." if had else ""), show="*", parent=root)
+        if new is None:
+            return
+        if new == "":
+            if had and messagebox.askyesno(APP_NAME, "Usunąć hasło? Program przestanie pytać o hasło.",
+                                           icon="warning", default="no", parent=root):
+                settings.pop("pw", None)
+                save_settings(settings)
+                paint_header()
+                log("Usunięto hasło programu.")
+            return
+        if len(new) < MIN_PASSWORD:
+            messagebox.showwarning(APP_NAME, f"Hasło musi mieć co najmniej {MIN_PASSWORD} znaki.", parent=root)
+            return
+        if simpledialog.askstring(APP_NAME, "Powtórz hasło:", show="*", parent=root) != new:
+            messagebox.showwarning(APP_NAME, "Hasła się różnią - hasło nie zostało zmienione.", parent=root)
+            return
+        settings["pw"] = make_pw_record(new)
+        save_settings(settings)
+        paint_header()
+        log("Ustawiono hasło programu." if not had else "Zmieniono hasło programu.")
 
     def toggle_theme():
         apply_theme("dark" if ui["mode"] == "light" else "light")
@@ -1227,6 +1294,10 @@ def run_gui():
              "pliki są wysyłane normalnie, a w logach pojawia się ostrzeżenie.")
 
         section("6", "Konfiguracje")
+        para(("Hasło programu", "b"), " (przycisk 🔒 w nagłówku, min. 4 znaki) chroni przed cudzym użyciem: "
+             "hasło jest wymagane przy wczytaniu zapisanej konfiguracji, nadpisaniu lub usunięciu jej "
+             "oraz przed każdym transferem. Hasło jest zapisane tylko jako skrót w ustawieniach programu. "
+             "To proste zabezpieczenie - nie chroni przed kimś, kto może edytować pliki programu na dysku.")
         para("Zestaw (źródło, cel, maski, atrybuty) zapisujesz pod nazwą przyciskiem ", ("Zapisz", "b"),
              ". ", ("Zapisz jako...", "b"), " tworzy kopię pod nową nazwą. Hasła trafiają do "
              "Menedżera poświadczeń Windows (moduł keyring).")
@@ -2333,9 +2404,15 @@ def run_gui():
         load("", "")
 
     # ----- konfiguracje: wybór / zapis / usuwanie -----
+    sel = {"v": ""}  # ostatnio wczytana konfiguracja (do cofnięcia wyboru po złym haśle)
+
     def on_select(_=None):
         name = combo.get()
         if name in configs:
+            if not require_password(f"Wczytanie konfiguracji „{name}”."):
+                combo.set(sel["v"])
+                return
+            sel["v"] = name
             apply_cfg(name, configs[name])
 
     combo.bind("<<ComboboxSelected>>", on_select)
@@ -2344,6 +2421,8 @@ def run_gui():
         name = (new_name or name_var.get()).strip()
         if not name:
             messagebox.showwarning(APP_NAME, "Podaj nazwę konfiguracji.")
+            return
+        if name in configs and not require_password(f"Nadpisanie konfiguracji „{name}”."):
             return
         cfg = current_cfg()
         configs[name] = cfg
@@ -2354,6 +2433,7 @@ def run_gui():
         name_var.set(name)
         combo["values"] = sorted(configs)
         combo.set(name)
+        sel["v"] = name
         log(f"Zapisano konfigurację „{name}”."
             + ("" if keyring else " (hasła nie są zapisywane - brak modułu keyring)"))
 
@@ -2364,11 +2444,13 @@ def run_gui():
 
     def delete():
         name = combo.get()
-        if name in configs and messagebox.askyesno(APP_NAME, f"Usunąć „{name}”?"):
+        if name in configs and messagebox.askyesno(APP_NAME, f"Usunąć „{name}”?") \
+                and require_password(f"Usunięcie konfiguracji „{name}”."):
             del configs[name]
             save_configs(configs)
             combo["values"] = sorted(configs)
             combo.set("")
+            sel["v"] = ""
 
     # ----- logi i transfer -----
     def log(text):
@@ -2471,6 +2553,8 @@ def run_gui():
         root.after(100, pump)
 
     def send():
+        if not require_password("Rozpoczęcie transferu."):
+            return
         if send_btn.done and not messagebox.askyesno(
                 APP_NAME, "Transfer został już zakończony.\n\nCzy na pewno chcesz powtórzyć cały transfer?",
                 icon="question", default="no", parent=root):

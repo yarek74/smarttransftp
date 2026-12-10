@@ -3472,7 +3472,7 @@ def run_gui():
         def close(val):
             result["v"] = val
             win.destroy()
-        cancel = tk.Button(btns, text="ANULUJ (bezpieczniej)", font=("Segoe UI", 11, "bold"),
+        cancel = tk.Button(btns, text="ANULUJ", font=("Segoe UI", 11, "bold"),
                            bg="#16a34a", fg="#ffffff", activebackground="#15803d", activeforeground="#ffffff",
                            relief="flat", bd=0, padx=18, pady=10, cursor="hand2",
                            command=lambda: close(False))

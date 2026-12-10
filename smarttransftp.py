@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.16"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.17"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -45,7 +45,7 @@ if not CONFIG_DIR.exists() and _OLD_DIR.is_dir():  # jednorazowe przeniesienie k
         pass
 FILE_MODE = "660"  # pliki na serwerze docelowym
 DIR_MODE = "770"   # katalogi na serwerze docelowym
-DEFAULT_ADV = {"file_mode": FILE_MODE, "dir_mode": DIR_MODE, "preserve": False, "pack": True}
+DEFAULT_ADV = {"file_mode": FILE_MODE, "dir_mode": DIR_MODE, "preserve": False, "pack": True, "changed": False}
 DEFAULT_EXCLUDE = ".git, .gitignore, .DS_Store, Thumbs.db, node_modules"
 ROLES = ("source", "target")
 OKC, BADC, CHKC = "#22c55e", "#ef4444", "#f59e0b"  # stan sprawdzania serwera
@@ -327,12 +327,14 @@ class FtpSftp:
             return out
         except ftplib.error_perm:
             pass  # serwer nie zna MLSD - użyj LIST
+        cur = self.ftp.pwd()
         try:
             self.ftp.cwd(path)
         except ftplib.error_perm as e:
             raise IOError(f"{path}: {e}")
         lines = []
         self.ftp.retrlines("LIST", lines.append)
+        self.ftp.cwd(cur)
         for ln in lines:
             m = _LIST_RE.match(ln.strip())
             if not m or m.group(1) == "l" or m.group(3) in (".", ".."):
@@ -900,6 +902,7 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
         if undated:
             why = f": {date_error}" if date_error else " (brak daty ze źródła)"
             log(f"Uwaga - nie zachowano daty {undated} plików{why}")
+            log("Uwaga - w trybie „tylko zmienione pliki” takie pliki będą wysyłane ponownie.")
     except Exception:
         if cancel and cancel.is_set():
             log(f"Wysłano w całości {sent} z {len(files)} plików.")
@@ -1006,6 +1009,87 @@ def _remove(path):
         pass
 
 
+# ---------- tylko zmienione pliki ----------
+MTIME_TOLERANCE = 2  # s - ZIP i część serwerów zaokrągla daty
+
+
+def archive_sizes(path):
+    """Rozmiary plików w archiwum zip lub tar.gz (klucze jak w archive_listing)."""
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            return {posixpath.normpath(i.filename): i.file_size for i in zf.infolist() if not i.is_dir()}
+    with tarfile.open(path) as tf:
+        return {posixpath.normpath(m.name): m.size for m in tf.getmembers() if m.isfile()}
+
+
+def scan_target(conn, remote_dir, files, dirs, exclude_patterns, exclude_dirs, log):
+    """Drzewo katalogu docelowego: ({plik: atrybuty}, {katalogi}); pomijane wzorce nie są liczone."""
+    sftp = conn.sftp()
+    ours = set(files) | set(dirs)
+    found, found_dirs, todo = {}, set(), [""]
+    while todo:
+        check_cancel(conn.cancel)
+        rel = todo.pop()
+        path = posixpath.join(remote_dir, rel) if rel else remote_dir
+        try:
+            entries = sftp.listdir_attr(path)
+        except IOError as e:
+            if not rel:
+                raise
+            log(f"Uwaga - nie można odczytać katalogu {path}: {e}")
+            continue
+        for a in entries:
+            if any(fnmatch.fnmatch(a.filename, p) for p in exclude_patterns):
+                continue
+            rr = f"{rel}/{a.filename}" if rel else a.filename
+            if stat.S_ISLNK(a.st_mode) and rr in ours:  # dowiązanie: liczy się to, na co wskazuje
+                try:
+                    a = sftp.stat(posixpath.join(remote_dir, rr))
+                except IOError:
+                    continue
+            if stat.S_ISDIR(a.st_mode):
+                if rr not in exclude_dirs:
+                    found_dirs.add(rr)
+                    todo.append(rr)
+            elif stat.S_ISREG(a.st_mode):
+                found[rr] = a
+    return found, found_dirs
+
+
+def find_changes(conn, archive, remote_dir, files, dirs, mtimes, exclude_patterns, exclude_dirs, log):
+    """Porównuje źródło (archiwum) z celem po rozmiarze i dacie.
+    Zwraca (nowe pliki, zmienione pliki, brakujące katalogi). Niczego na celu nie usuwa."""
+    found, found_dirs = scan_target(conn, remote_dir, files, dirs, exclude_patterns, exclude_dirs, log)
+    sizes = archive_sizes(archive)
+    sftp = conn.sftp()
+    new, changed = [], []
+    for f in files:
+        check_cancel(conn.cancel)
+        there = found.get(f)
+        if there is None:
+            new.append(f)
+            continue
+        if there.st_size != sizes.get(f):
+            changed.append(f)
+            continue
+        theirs = there.st_mtime
+        if theirs is None and hasattr(sftp, "mtime"):  # FTP bez MLSD
+            theirs = sftp.mtime(posixpath.join(remote_dir, f))
+        ours = mtimes.get(f)
+        if ours is None or theirs is None or abs(int(ours) - int(theirs)) > MTIME_TOLERANCE:
+            changed.append(f)
+    missing = [d for d in dirs if d not in found_dirs]
+    log(f"Porównanie: nowe {len(new)}, zmienione {len(changed)}, bez zmian {len(files) - len(new) - len(changed)}.")
+    extra = sorted(set(found) - set(files))
+    if extra:
+        log(f"Uwaga - pliki tylko na serwerze docelowym ({len(extra)}) - zostają bez zmian:")
+        for f in extra[:20]:
+            log(f"    {f}")
+        if len(extra) > 20:
+            log(f"    … i {len(extra) - 20} więcej")
+    return new, changed, missing
+
+
 # ---------- transfer ----------
 def confirm_overwrite(ask, log, where, names):
     """Pyta o zgodę, gdy katalog docelowy nie jest pusty."""
@@ -1016,6 +1100,17 @@ def confirm_overwrite(ask, log, where, names):
     if ask and not ask("Katalog docelowy nie jest pusty - pliki mogą zostać nadpisane.", danger=True,
                        where=where, names=names):
         raise Cancelled("Transfer anulowany - katalog docelowy nie jest pusty.")
+
+
+def confirm_changed(ask, log, where, names):
+    """Tryb „tylko zmienione”: pyta o zgodę tylko wtedy, gdy istniejące pliki będą nadpisane."""
+    if not names:
+        return
+    names = sorted(names)
+    log(f"UWAGA - zostanie nadpisanych plików: {len(names)}.")
+    if ask and not ask("Pliki na serwerze docelowym zostaną nadpisane.", danger=True,
+                       where=where, names=names, changed=True):
+        raise Cancelled("Transfer anulowany - nie potwierdzono nadpisania plików.")
 
 
 class ExtractError(Exception):
@@ -1032,6 +1127,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
     dir_mode = adv["dir_mode"] if valid_mode(adv["dir_mode"]) else DIR_MODE
     preserve = bool(adv.get("preserve")) and src["type"] == "server" and dst["type"] == "server"
     pack = bool(adv.get("pack", True))  # False: pliki na serwer docelowy idą pojedynczo
+    changed_only = bool(adv.get("changed")) and dst["type"] == "server"
     if src["type"] == "local" and dst["type"] == "local" and \
             os.path.abspath(src["local_dir"]) == os.path.abspath(dst["local_dir"]):
         raise ValueError("Nie można skopiować w to samo miejsce: źródło i cel są identyczne.")
@@ -1093,8 +1189,28 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                 raise RuntimeError(
                     f"Katalog na serwerze nie istnieje: {remote_dir}. "
                     "Utwórz go najpierw na serwerze lub popraw ścieżkę.")
-            confirm_overwrite(ask, log, f"{dst['host']}:{remote_dir}", conn.sftp().listdir(remote_dir))
-            if getattr(conn.client, "no_exec", False) or not pack:
+            if not changed_only:  # w trybie „tylko zmienione” pytamy po porównaniu, o konkretne pliki
+                confirm_overwrite(ask, log, f"{dst['host']}:{remote_dir}", conn.sftp().listdir(remote_dir))
+            if changed_only:
+                stage["v"] = "porównywanie plików"
+                log("Porównuję pliki ze stanem na serwerze docelowym...")
+                new, changed, send_dirs = find_changes(conn, archive, remote_dir, files, dirs, mtimes,
+                                                       exclude, exdirs, log)
+                confirm_changed(ask, log, f"{dst['host']}:{remote_dir}", changed)
+                send_files = new + changed
+                if send_files or send_dirs:
+                    stage["v"] = "wysyłanie zmienionych plików"
+                    log(f"Wysyłam pojedynczo: {len(send_files)} plików...")
+                    if preserve:
+                        log("Uwaga: w tym trybie nie zachowuję uprawnień ze źródła - "
+                            f"ustawiam pliki {file_mode}, katalogi {dir_mode}.")
+                    cancel.check()
+                    touched = True
+                    upload_via_sftp(conn, archive, remote_dir, send_files, send_dirs, dir_mode, file_mode,
+                                    log, progress, mtimes)
+                else:
+                    log("Brak zmian - nic nie trzeba wysyłać.")
+            elif getattr(conn.client, "no_exec", False) or not pack:
                 if getattr(conn.client, "no_exec", False):
                     stage["v"] = "wysyłanie plików (FTP)"
                     log("FTP nie pozwala rozpakować archiwum na serwerze - wysyłam pliki pojedynczo...")
@@ -1623,7 +1739,7 @@ def run_gui():
             save_settings(settings)
         ttk.Checkbutton(body, text="Sprawdzaj aktualizacje przy starcie programu", variable=auto_var,
                         command=toggle_auto).pack(anchor="w", pady=(10, 10), side="bottom")
-        coffee_button(body).pack(side="bottom", pady=(0, 10))   # pod rzędem przycisków
+        coffee_button(body).pack(side="bottom", pady=(14, 4))   # pod rzędem przycisków
         btns = ttk.Frame(body)
         btns.pack(side="bottom", fill="x")
         st = {"info": None, "busy": False}
@@ -1918,6 +2034,12 @@ def run_gui():
              " (archiwum rozpakowywane na serwerze, szybciej) albo ", ("pojedyncze pliki", "b"),
              " (bez rozpakowywania na serwerze - przydatne, gdy serwer na to nie pozwala). "
              "FTP zawsze wysyła pliki pojedynczo. Wybór jest zapisywany w konfiguracji.")
+        para(("Tylko zmienione pliki", "b"), ": program porównuje rozmiar i datę modyfikacji z tym, co jest "
+             "na serwerze docelowym, i wysyła pojedynczo tylko nowe i różniące się pliki (wersja ze źródła "
+             "nadpisuje tę na serwerze). Niczego nie usuwa - pliki będące tylko na serwerze wypisuje w logu. "
+             "Pierwszy transfer w tym trybie po wysyłce pakowanej może wysłać więcej plików, niż się "
+             "zmieniło, bo daty na serwerze mogą być inne. Ostrzeżenie pojawia się po porównaniu i tylko "
+             "wtedy, gdy jakieś pliki mają być nadpisane - z ich listą.")
         para("Przy wysyłaniu pojedynczych plików na serwer zachowywane są daty modyfikacji plików "
              "źródłowych (nie katalogów). Jeśli serwer na to nie pozwala (np. FTP bez polecenia MFMT), "
              "pliki są wysyłane normalnie, a w logach pojawia się ostrzeżenie.")
@@ -2511,6 +2633,8 @@ def run_gui():
                     variable=adv["pack"]).pack(side="left", padx=(10, 0))
     ttk.Radiobutton(mode_row, text="pojedyncze pliki", value="0",
                     variable=adv["pack"]).pack(side="left", padx=(10, 0))
+    ttk.Radiobutton(mode_row, text="tylko zmienione pliki", value="changed",
+                    variable=adv["pack"]).pack(side="left", padx=(10, 0))
     send_btn = ProgressButton(send_box, "TRANSFERUJ", lambda: send())
     send_btn.grid(row=1, column=0, sticky="ew")
     themed.append(send_btn.redraw)
@@ -2560,7 +2684,8 @@ def run_gui():
                 "advanced": {"file_mode": adv["file_mode"].get().strip(),
                              "dir_mode": adv["dir_mode"].get().strip(),
                              "preserve": adv["preserve"].get() == "1",
-                             "pack": adv["pack"].get() == "1"}}
+                             "pack": adv["pack"].get() == "1",
+                             "changed": adv["pack"].get() == "changed"}}
 
     def apply_cfg(name, cfg):
         name_var.set(name)
@@ -2574,7 +2699,7 @@ def run_gui():
         adv["file_mode"].set(a["file_mode"])
         adv["dir_mode"].set(a["dir_mode"])
         adv["preserve"].set("1" if a["preserve"] else "0")
-        adv["pack"].set("1" if a["pack"] else "0")
+        adv["pack"].set("changed" if a["changed"] else "1" if a["pack"] else "0")
 
     def browse_local(role):
         d = filedialog.askdirectory(title="Wskaż katalog")
@@ -3108,7 +3233,7 @@ def run_gui():
         logbox.see("end")
         logbox.config(state="disabled")
 
-    def show_overwrite(where, names):
+    def show_overwrite(where, names, changed=False):
         """Krzykliwe ostrzeżenie o nadpisaniu plików. Zwraca True tylko po świadomym potwierdzeniu."""
         red, dark = "#dc2626", "#7f1d1d"
         win = tk.Toplevel(root)
@@ -3119,18 +3244,21 @@ def run_gui():
         result = {"v": False}
         band = tk.Frame(win, bg=red)
         band.pack(fill="x")
-        tk.Label(band, text="⚠  UWAGA!  KATALOG DOCELOWY NIE JEST PUSTY", bg=red, fg="#ffffff",
+        title = "PLIKI ZOSTANĄ NADPISANE" if changed else "KATALOG DOCELOWY NIE JEST PUSTY"
+        tk.Label(band, text="⚠  UWAGA!  " + title, bg=red, fg="#ffffff",
                  font=("Segoe UI", 15, "bold"), padx=18, pady=14).pack(anchor="w")
         body = tk.Frame(win, bg="#fff1f2", padx=20, pady=14)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="PLIKI MOGĄ ZOSTAĆ NADPISANE!", bg="#fff1f2", fg=red,
+        headline = "TE PLIKI RÓŻNIĄ SIĘ OD ŹRÓDŁA:" if changed else "PLIKI MOGĄ ZOSTAĆ NADPISANE!"
+        tk.Label(body, text=headline, bg="#fff1f2", fg=red,
                  font=("Segoe UI", 14, "bold")).pack(anchor="w")
         tk.Label(body, text="Istniejące pliki o tych samych nazwach zostaną zastąpione\n"
                             "nowymi i nie będzie można ich odzyskać.",
                  bg="#fff1f2", fg=dark, font=("Segoe UI", 10, "bold"), justify="left").pack(anchor="w", pady=(2, 10))
         tk.Label(body, text=where, bg="#fff1f2", fg="#111827", font=("Consolas", 10, "bold"),
                  wraplength=480, justify="left").pack(anchor="w")
-        tk.Label(body, text=f"Elementów w katalogu: {len(names)}", bg="#fff1f2", fg=dark,
+        count = "Plików do nadpisania" if changed else "Elementów w katalogu"
+        tk.Label(body, text=f"{count}: {len(names)}", bg="#fff1f2", fg=dark,
                  font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
         lst = tk.Text(body, height=min(8, len(names)), width=60, bg="#ffffff", fg="#111827",
                       relief="solid", bd=1, font=("Consolas", 9))
@@ -3185,7 +3313,7 @@ def run_gui():
                 elif kind == "ask":
                     text, kw, ev, res = val
                     if kw.get("danger"):
-                        res["v"] = show_overwrite(kw["where"], kw["names"])
+                        res["v"] = show_overwrite(kw["where"], kw["names"], kw.get("changed", False))
                         ev.set()
                         continue
                     res["v"] = messagebox.askyesno(APP_NAME, text, icon="warning", default="no", parent=root)

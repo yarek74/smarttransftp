@@ -108,8 +108,22 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
 Repozytorium musi być publiczne (program pyta API bez logowania). Instalator nie jest podpisany (SmartScreen ostrzega).
 Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerShella: `echo ... >>`).
 
-## Pomysły na rozwój (nie zlecone)
+## Stan projektu
 
-- Podpis cyfrowy instalatora (certyfikat code signing), by uniknąć ostrzeżenia SmartScreen.
-- Podział pliku na moduły (`core`, `ftp`, `gui`) i testy jednostkowe `deploy`.
-- Niejawny FTPS (990), logowanie agentem SSH, anulowanie trwającego transferu, tryb „tylko zmienione pliki”.
+Wersja **1.14** (GitHub `main`). Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
+dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
+Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
+Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.14` na GitHubie (test aktualizacji z 1.13).
+
+## Lista do zrobienia (zaczynamy od punktu 1)
+
+1. **Anulowanie trwającego transferu** — przycisk „Przerwij”; bezpieczne zamknięcie połączenia i komunikat w logu;
+   przerwanie na każdym etapie (pakowanie, wysyłka, rozpakowanie). Nakład średni.
+2. **Tryb „tylko zmienione pliki”** — porównanie rozmiaru/daty źródła i celu, wysyłka różnic; trzeba zdecydować, co z plikami
+   usuniętymi w źródle; obsłużyć FTP i SFTP. Nakład duży.
+3. **Niejawny FTPS (port 990)** — rozszerzenie `FtpClient`. Nakład mały/średni, tylko gdy pojawi się taki serwer.
+4. **Logowanie agentem SSH** (Pageant/OpenSSH) — opcja w oknie + komunikaty. Nakład mały.
+5. **Podział pliku na moduły (`core`, `ftp`, `gui`) i testy jednostkowe `deploy`** — porządki, na końcu.
+
+(Podpis cyfrowy instalatora — poza zakresem, na razie nie planowany.)

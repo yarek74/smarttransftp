@@ -53,6 +53,8 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
 w wątku pomocniczym), `Conn.abort()`, `Conn.run_long()` (zapamiętuje PID), `Conn.temps/pids` + `cleanup_cancelled()`
 (świeże połączenie: `kill`, usunięcie plików tymczasowych). Nowa długa operacja musi sprawdzać `check_cancel`.
 Plików już wysłanych do celu (także urwanego) program nie kasuje — tylko je zgłasza w logu.
+Przy wysyłaniu pojedynczych plików na serwer przerwanie jest dwustopniowe (`request_stop`, `begin_file`/`end_file`):
+1. klik kończy bieżący plik, 2. klik („Przerwij natychmiast”) urywa go — ustalenie z użytkownikiem.
 
 **Aktualizacje (GitHub Releases)** — funkcje na poziomie modułu, testowalne bez GUI (`tests/test_update.py`):
 - `parse_version`, `fetch_latest_release` (API `releases/latest`; asset pasujący do `INSTALLER_RE` = `setup*.exe`),
@@ -116,11 +118,11 @@ Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerS
 
 ## Stan projektu
 
-Wersja **1.15**. Przycisk „Przerwij” (niesprawdzony w GUI i na prawdziwym serwerze SSH). Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+Wersja **1.16** (dwustopniowe przerywanie). Przycisk „Przerwij” (niesprawdzony w GUI i na prawdziwym serwerze SSH). Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
 okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
 dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
 Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
-Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.15` na GitHubie.
+Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.16` na GitHubie.
 
 ## Lista do zrobienia (następny: punkt 2)
 

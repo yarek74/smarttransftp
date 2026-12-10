@@ -179,3 +179,38 @@ run(cfg(pack=False), m.CancelToken(), trigger="pojedynczo",
     expect_log=["Wysłano w całości 1 z 5", "tylko częściowo: /dst/f"])
 assert not fake.removed  # plików strony nie kasujemy
 print("pliki pojedynczo OK")
+
+
+# 4) pierwsze kliknięcie czeka na koniec bieżącego pliku, drugie przerywa natychmiast
+def two_step(clicks):
+    token, results = m.CancelToken(), []
+
+    class Slow(Fake):
+        def client(self):
+            client = super().client()
+            sftp = client.open_sftp()
+
+            def put(local, remote, callback=None):
+                self.puts += 1
+                if self.puts == 2:
+                    results.extend(token.request_stop() for _ in range(clicks))
+                    callback(1, 2)
+                    self.done = remote
+            sftp.put = put
+            client.open_sftp = lambda: sftp
+            return client
+
+    fake = use(Slow(exec_ok=False))
+    fake.done = None
+    logs = run(cfg(pack=False), token)
+    return fake, results, logs
+
+
+fake, results, logs = two_step(1)
+assert results == [False] and fake.done and fake.puts == 2, (results, fake.puts, logs)
+assert any("Wysłano w całości 2 z 5" in t for t in logs) and not any("ten plik" in t for t in logs), logs
+fake, results, logs = two_step(2)
+assert results == [False, True] and fake.puts == 2, (results, logs)
+assert any("Wysłano w całości 1 z 5" in t for t in logs) and any("ten plik" in t for t in logs), logs
+assert m.CancelToken().request_stop() is True  # poza wysyłaniem pliku: od razu
+print("dwustopniowe przerywanie OK")

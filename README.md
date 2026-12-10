@@ -20,7 +20,7 @@ Interfejs jest po polsku.
 - Pomijanie plików (maski, np. `.git`, `node_modules`, `*.log`) i katalogów (wybór z drzewa źródła).
 - Ostrzeżenie, gdy katalog docelowy nie jest pusty (pliki mogą zostać nadpisane).
 - Automatyczne sprawdzanie danych serwera i katalogu, ponowne łączenie po zerwaniu sesji.
-- Przycisk „Przerwij” w trakcie transferu (zamyka połączenie i usuwa pliki tymczasowe).
+- Przycisk „Przerwij” w trakcie transferu (zamyka połączenie i usuwa pliki tymczasowe; przy wysyłaniu pojedynczych plików najpierw kończy bieżący).
 - Hasło programu (chroni wczytywanie/nadpisywanie konfiguracji i transfer).
 - Aktualizacje: program sam sprawdza GitHub Releases i proponuje instalację nowej wersji.
 - Motyw jasny i ciemny, wbudowana pomoc.

@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.15"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.16"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -167,6 +167,8 @@ class CancelToken:
 
     def __init__(self):
         self._event, self._lock, self._hooks = threading.Event(), threading.Lock(), []
+        self._in_file = False  # trwa wysyłanie pojedynczego pliku na serwer
+        self.finishing = False  # przerwać po dokończeniu tego pliku
 
     def is_set(self):
         return self._event.is_set()
@@ -177,6 +179,27 @@ class CancelToken:
 
     def wait(self, seconds):
         return self._event.wait(seconds)
+
+    def request_stop(self):
+        """Kliknięcie „Przerwij”. W trakcie wysyłania pliku pierwsze tylko prosi o przerwanie po nim
+        (zwraca False); w innym przypadku oraz drugie kliknięcie przerywa natychmiast (True)."""
+        with self._lock:
+            if self._in_file and not self.finishing:
+                self.finishing = True
+                return False
+        self.cancel()
+        return True
+
+    def begin_file(self):
+        with self._lock:
+            self.check()
+            self._in_file = True
+
+    def end_file(self):
+        """Zwraca True, gdy w trakcie tego pliku poproszono o przerwanie."""
+        with self._lock:
+            self._in_file = False
+            return self.finishing
 
     def add_hook(self, fn):
         """fn zostanie wywołane przy przerwaniu (od razu, jeśli już przerwano)."""
@@ -850,7 +873,8 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
         total = len(files) or 1
         for i, f in enumerate(files, 1):
             rp = posixpath.join(remote_dir, f)
-            check_cancel(cancel)
+            if cancel:
+                cancel.begin_file()
             current = rp
             sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=lambda d, t: check_cancel(cancel))
             sent, current = sent + 1, None
@@ -864,6 +888,10 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
             else:
                 undated += 1
             progress(i / total * 100)
+            # plik (z uprawnieniami i datą) jest kompletny - teraz można spełnić prośbę o przerwanie
+            if cancel and cancel.end_file() and i < len(files):
+                cancel.cancel()
+                cancel.check()
         check_cancel(cancel)  # chmod/utime ostatniego pliku mógł zostać przerwany
         sftp.close()
         log(f"Próba ustawienia uprawnień zakończona (pliki {file_mode}, katalogi {dir_mode}).")
@@ -1883,6 +1911,9 @@ def run_gui():
         para("W trakcie transferu obok pojawia się ", ("Przerwij", "b"), ". Program zrywa połączenie, "
              "zatrzymuje polecenia na serwerze i usuwa swoje pliki tymczasowe. Pliki już skopiowane "
              "do celu zostają - katalog może być zaktualizowany częściowo, więc uruchom transfer ponownie.")
+        para("Przy wysyłaniu pojedynczych plików pierwsze kliknięcie czeka, aż bieżący plik wyśle się "
+             "w całości. ", ("Przerwij natychmiast", "b"), " (drugie kliknięcie) urywa go od razu - "
+             "przydatne przy dużym pliku lub zawieszonym połączeniu.")
         para("Nad przyciskiem wybierasz sposób wysyłania na serwer docelowy: ", ("pakowane", "b"),
              " (archiwum rozpakowywane na serwerze, szybciej) albo ", ("pojedyncze pliki", "b"),
              " (bez rozpakowywania na serwerze - przydatne, gdy serwer na to nie pozwala). "
@@ -3172,10 +3203,19 @@ def run_gui():
 
     def stop():
         token = running["cancel"]
-        if token and not token.is_set():
+        if not token or token.is_set():
+            return
+        if token.request_stop():
             stop_btn.configure(state="disabled", text="Przerywanie...", cursor="arrow")
             log("Uwaga: przerywam transfer...")
-            token.cancel()
+            return
+        log("Uwaga: przerwę po wysłaniu bieżącego pliku. „Przerwij natychmiast” urwie go w połowie.")
+        stop_btn.configure(state="disabled", text="Przerwij natychmiast", cursor="arrow")
+
+        def arm():  # krótka blokada, żeby dwuklik nie urwał pliku
+            if running["cancel"] is token and not token.is_set():
+                stop_btn.configure(state="normal", cursor="hand2")
+        root.after(700, arm)
 
     def send():
         if send_btn.done:

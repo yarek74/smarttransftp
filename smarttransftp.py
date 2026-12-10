@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.13"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.14"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -1089,6 +1089,28 @@ def resource_path(name):
     base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, name)
 
+def load_logo_png(prefer=128):
+    """Wyciąga z pliku .ico klatkę PNG (najbliższą rozmiarowi `prefer`) jako bajty PNG albo None.
+    Dzięki temu logo można pokazać w Tk bez dodatkowych plików i bez Pillow."""
+    try:
+        with open(resource_path("smarttransftp.ico"), "rb") as f:
+            data = f.read()
+        count = int.from_bytes(data[4:6], "little")
+        best = None
+        for i in range(count):
+            e = data[6 + 16 * i: 22 + 16 * i]
+            size = e[0] or 256
+            length = int.from_bytes(e[8:12], "little")
+            offset = int.from_bytes(e[12:16], "little")
+            blob = data[offset:offset + length]
+            if blob[:8] != b"\x89PNG\r\n\x1a\n":
+                continue
+            if best is None or abs(size - prefer) < abs(best[0] - prefer):
+                best = (size, blob)
+        return best[1] if best else None
+    except Exception:
+        return None
+
 
 # ---------- GUI ----------
 def run_gui():
@@ -1207,6 +1229,13 @@ def run_gui():
         except Exception:
             pass
 
+    def coffee_button(parent):
+        """Przycisk wsparcia autora (jednakowy w oknach: O programie, Pomoc, Aktualizacje)."""
+        return tk.Button(parent, text="☕  Postaw mi kawę", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
+                         padx=16, pady=7, cursor="hand2", bg=P["HB_BG"], fg=P["HB_FG"],
+                         activebackground=P["HB_ACTIVE"], activeforeground=P["HB_FG"],
+                         command=lambda: webbrowser.open("https://buycoffee.to/ironhawk"))
+
     # ----- nagłówek: tytuł, przełącznik motywu, pomoc -----
     header = tk.Frame(root)
     header.pack(fill="x")
@@ -1218,6 +1247,9 @@ def run_gui():
     help_btn = tk.Button(header, text="?", font=("Segoe UI", 13, "bold"), relief="flat", bd=0,
                          width=3, pady=3, cursor="hand2", command=lambda: show_help())
     help_btn.pack(side="right", padx=(6, 16), pady=10)
+    about_btn = tk.Button(header, text="ⓘ", font=("Segoe UI", 13, "bold"), relief="flat", bd=0,
+                          width=3, pady=3, cursor="hand2", command=lambda: show_about())
+    about_btn.pack(side="right", padx=6, pady=10)
     theme_btn = tk.Button(header, text="", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
                           padx=14, pady=6, cursor="hand2", command=lambda: toggle_theme())
     theme_btn.pack(side="right", padx=6, pady=10)
@@ -1231,7 +1263,7 @@ def run_gui():
     def paint_header():
         for w in (header, title_lbl, sub_lbl):
             w.configure(bg=P["HEAD"])
-        for b in (help_btn, theme_btn, pw_btn, upd_btn):
+        for b in (help_btn, about_btn, theme_btn, pw_btn, upd_btn):
             b.configure(bg=P["HB_BG"], fg=P["HB_FG"], activebackground=P["HB_ACTIVE"],
                         activeforeground=P["HB_FG"], highlightthickness=0)
         theme_btn.configure(text="☾  Ciemny" if ui["mode"] == "light" else "☀  Jasny")
@@ -1319,6 +1351,7 @@ def run_gui():
             save_settings(settings)
         ttk.Checkbutton(body, text="Sprawdzaj aktualizacje przy starcie programu", variable=auto_var,
                         command=toggle_auto).pack(anchor="w", pady=(10, 10), side="bottom")
+        coffee_button(body).pack(side="bottom", pady=(0, 10))   # pod rzędem przycisków
         btns = ttk.Frame(body)
         btns.pack(side="bottom", fill="x")
         st = {"info": None, "busy": False}
@@ -1470,6 +1503,37 @@ def run_gui():
                 msgs.put(("update", info))
         threading.Thread(target=work, daemon=True).start()
 
+    def show_about():
+        """Okno „O programie”: logo, autor (link), krótki opis i link do wsparcia."""
+        win = tk.Toplevel(root)
+        win.title("O programie - SmartTransFTP")
+        win.configure(bg=P["CARD"])
+        win.transient(root)
+        win.resizable(False, False)
+        png = load_logo_png(128)
+        if png:
+            try:
+                import base64
+                win._logo = tk.PhotoImage(data=base64.b64encode(png))  # referencja chroni przed usunięciem
+                tk.Label(win, image=win._logo, bg=P["CARD"]).pack(padx=50, pady=(26, 10))
+            except Exception:
+                win._logo = None
+
+        def link(parent, text, url, font):
+            lb = tk.Label(parent, text=text, bg=P["CARD"], fg=P["ACCENT"], font=font, cursor="hand2")
+            lb.bind("<Button-1>", lambda e: webbrowser.open(url))
+            lb.bind("<Enter>", lambda e: lb.configure(font=font + ("underline",)))
+            lb.bind("<Leave>", lambda e: lb.configure(font=font))
+            return lb
+
+        link(win, "© IronHawk", "https://ironhawk.pl", ("Segoe UI", 12, "bold")).pack(pady=(4, 10))
+        tk.Label(win, text="Kopiowanie katalogów:\ndysk → serwer,  serwer → dysk,  serwer → serwer",
+                 bg=P["CARD"], fg=P["FG"], font=("Segoe UI", 10), justify="center").pack(padx=40)
+        coffee_button(win).pack(pady=(18, 8))
+        ttk.Button(win, text="Zamknij", command=win.destroy).pack(pady=(4, 20))
+        win.bind("<Escape>", lambda e: win.destroy())
+        center(win)
+
     def show_help():
         win = tk.Toplevel(root)
         win.title("Pomoc - SmartTransFTP")
@@ -1481,7 +1545,10 @@ def run_gui():
                  font=("Segoe UI", 16, "bold")).pack(side="left", padx=(18, 8), pady=10)
         tk.Label(band, text="Jak używać SmartTransFTP", bg=P["HEAD"], fg="#dbeafe",
                  font=("Segoe UI", 10)).pack(side="left", pady=10)
-        ttk.Button(win, text="Zamknij", command=win.destroy).pack(side="bottom", pady=10)
+        foot = tk.Frame(win, bg=P["BG"])
+        foot.pack(side="bottom", pady=10)
+        coffee_button(foot).pack(side="left", padx=(0, 10))
+        ttk.Button(foot, text="Zamknij", command=win.destroy).pack(side="left")
         body = ttk.Frame(win)
         body.pack(fill="both", expand=True)
         txt = tk.Text(body, wrap="word", relief="flat", bd=0, highlightthickness=0, cursor="arrow",
@@ -2848,11 +2915,12 @@ def run_gui():
         root.after(100, pump)
 
     def send():
-        if not require_password("Rozpoczęcie transferu."):
+        if send_btn.done:
+            # pierwsze kliknięcie po zakończeniu tylko przywraca napis TRANSFERUJ (bez hasła);
+            # transfer rusza przy kolejnym kliknięciu
+            send_btn.set_done(False)
             return
-        if send_btn.done and not messagebox.askyesno(
-                APP_NAME, "Transfer został już zakończony.\n\nCzy na pewno chcesz powtórzyć cały transfer?",
-                icon="question", default="no", parent=root):
+        if not require_password("Rozpoczęcie transferu."):
             return
         cfg = current_cfg()
         if cfg["source"]["type"] == "local" and cfg["target"]["type"] == "local":

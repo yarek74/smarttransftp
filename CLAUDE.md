@@ -90,7 +90,7 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
 - Znacznik „ŹRÓDŁO” i pełnoszerokościowa ramka „Pomiń” zostały odrzucone.
 - Sekcja „Konfiguracje” w jednym wierszu (lista, nazwa, Zapisz / Zapisz jako… / Usuń).
 - Pole Logi nie może zniknąć przy zwężaniu okna.
-- Po udanym transferze przycisk = „ZAKOŃCZONO TRANSFER”; kliknięcie pyta o potwierdzenie powtórzenia.
+- Po udanym transferze przycisk = „ZAKOŃCZONO TRANSFER”; pierwsze kliknięcie tylko przywraca napis „TRANSFERUJ”, dopiero kolejne rusza transfer.
 - Niepusty katalog docelowy: głośne, rzucające się w oczy ostrzeżenie z potwierdzeniem.
 
 ## Testowanie

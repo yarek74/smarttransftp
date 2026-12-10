@@ -37,7 +37,7 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
   rzuca `FtpNoExec` z tekstem „Administratively prohibited”, więc cały kod ścieżki „bez exec” działa bez zmian.
   Atrybut `no_exec = True` — `deploy` wysyła wtedy pliki od razu pojedynczo.
 - `Conn` — połączenie z automatycznym ponownym łączeniem (`_call`), jednym buforowanym kanałem SFTP (`sftp()`),
-  `can_exec()`, `is_dir()`, `exec_stdin()`. `_KeepSftp` — nakładka z pustym `close()` (patrz pułapki).
+  `can_exec()`, `is_dir()`, `run_long()`. `_KeepSftp` — nakładka z pustym `close()` (patrz pułapki).
 - `describe_ssh_error(e)` — tłumaczy wyjątki na polskie komunikaty. `exec_blocked(e)`, `is_session_dead(e)`.
 
 **Archiwa i transfer**
@@ -48,6 +48,11 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
   (kolejka `msgs` + `threading.Event`); kw `danger=True` pokazuje głośne okno nadpisania.
   Przepływ celu SSH: sprawdź katalog → `confirm_overwrite` → wyślij archiwum → rozpakuj (`unzip`/`python3 -m zipfile`/`tar`)
   → `chmod` przez `xargs`; przy `ExtractError`/`exec_blocked` dwa pytania (wysłać pojedynczo? zostawić archiwum?).
+
+**Przerywanie** — `CancelToken` (`deploy(..., cancel=)`), `Cancelled`, `interruptible()` (blokujące operacje sieciowe
+w wątku pomocniczym), `Conn.abort()`, `Conn.run_long()` (zapamiętuje PID), `Conn.temps/pids` + `cleanup_cancelled()`
+(świeże połączenie: `kill`, usunięcie plików tymczasowych). Nowa długa operacja musi sprawdzać `check_cancel`.
+Plików już wysłanych do celu (także urwanego) program nie kasuje — tylko je zgłasza w logu.
 
 **Aktualizacje (GitHub Releases)** — funkcje na poziomie modułu, testowalne bez GUI (`tests/test_update.py`):
 - `parse_version`, `fetch_latest_release` (API `releases/latest`; asset pasujący do `INSTALLER_RE` = `setup*.exe`),
@@ -98,6 +103,7 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
 - W środowisku bez Tk/paramiko sprawdzano tylko składnię (`python -c "import ast; ast.parse(open('smarttransftp.py', encoding='utf-8').read())"`).
 - Logikę testowano atrapami; `tests/test_ftp_mock.py` stawia lokalny serwer FTP i sprawdza `FtpClient`/`deploy`
   (atrapuje `paramiko` i `tkinter`, więc działa bez nich): `python tests/test_ftp_mock.py`.
+- `tests/test_cancel.py` — przerywanie na każdym etapie (atrapy): `python tests/test_cancel.py`.
 - `tests/test_update.py` — logika aktualizacji (atrapuje `urlopen`): `python tests/test_update.py`.
 - Na Windowsie: `python smarttransftp.py`, a po zmianach `build_exe.bat` i test programu.
 
@@ -110,16 +116,15 @@ Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerS
 
 ## Stan projektu
 
-Wersja **1.14** (GitHub `main`). Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+Wersja **1.15**. Przycisk „Przerwij” (niesprawdzony w GUI i na prawdziwym serwerze SSH). Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
 okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
 dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
 Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
-Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.14` na GitHubie (test aktualizacji z 1.13).
+Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.15` na GitHubie.
 
-## Lista do zrobienia (zaczynamy od punktu 1)
+## Lista do zrobienia (następny: punkt 2)
 
-1. **Anulowanie trwającego transferu** — przycisk „Przerwij”; bezpieczne zamknięcie połączenia i komunikat w logu;
-   przerwanie na każdym etapie (pakowanie, wysyłka, rozpakowanie). Nakład średni.
+1. ~~Anulowanie trwającego transferu~~ — zrobione w 1.15.
 2. **Tryb „tylko zmienione pliki”** — porównanie rozmiaru/daty źródła i celu, wysyłka różnic; trzeba zdecydować, co z plikami
    usuniętymi w źródle; obsłużyć FTP i SFTP. Nakład duży.
 3. **Niejawny FTPS (port 990)** — rozszerzenie `FtpClient`. Nakład mały/średni, tylko gdy pojawi się taki serwer.

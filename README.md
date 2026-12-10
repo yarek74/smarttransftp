@@ -20,6 +20,7 @@ Interfejs jest po polsku.
 - Pomijanie plików (maski, np. `.git`, `node_modules`, `*.log`) i katalogów (wybór z drzewa źródła).
 - Ostrzeżenie, gdy katalog docelowy nie jest pusty (pliki mogą zostać nadpisane).
 - Automatyczne sprawdzanie danych serwera i katalogu, ponowne łączenie po zerwaniu sesji.
+- Przycisk „Przerwij” w trakcie transferu (zamyka połączenie i usuwa pliki tymczasowe).
 - Hasło programu (chroni wczytywanie/nadpisywanie konfiguracji i transfer).
 - Aktualizacje: program sam sprawdza GitHub Releases i proponuje instalację nowej wersji.
 - Motyw jasny i ciemny, wbudowana pomoc.
@@ -90,5 +91,6 @@ SmartScreen może pokazać ostrzeżenie. Uruchomiony z kodu źródłowego progra
 | `tools/get_version.py` | wypisuje `APP_VERSION` (dla skryptów budowania) |
 | `requirements.txt` | zależności |
 | `tests/test_ftp_mock.py` | test klienta FTP na lokalnym, atrapowym serwerze |
+| `tests/test_cancel.py` | test przerywania transferu na każdym etapie |
 | `tests/test_update.py` | test logiki aktualizacji (bez sieci) |
 | `CLAUDE.md` | opis architektury i pułapek dla dalszego rozwoju w Claude Code |

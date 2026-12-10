@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.14"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.15"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -152,6 +152,90 @@ def set_password(name, role, user, host, password):
             keyring.set_password(f"{APP_NAME}:{name}:{role}", f"{user}@{host}", password)
         except Exception:
             pass
+
+
+# ---------- przerywanie transferu ----------
+class Cancelled(RuntimeError):
+    """Użytkownik anulował transfer."""
+
+
+CANCEL_MSG = "Transfer przerwany przez użytkownika."
+
+
+class CancelToken:
+    """Sygnał „Przerwij”: ustawiany z okna, sprawdzany w wątku transferu."""
+
+    def __init__(self):
+        self._event, self._lock, self._hooks = threading.Event(), threading.Lock(), []
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def check(self):
+        if self._event.is_set():
+            raise Cancelled(CANCEL_MSG)
+
+    def wait(self, seconds):
+        return self._event.wait(seconds)
+
+    def add_hook(self, fn):
+        """fn zostanie wywołane przy przerwaniu (od razu, jeśli już przerwano)."""
+        with self._lock:
+            if not self._event.is_set():
+                self._hooks.append(fn)
+                return
+        fn()
+
+    def cancel(self):
+        with self._lock:
+            self._event.set()
+            hooks, self._hooks = self._hooks, []
+        for fn in hooks:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def check_cancel(cancel):
+    if cancel is not None:
+        cancel.check()
+
+
+def interruptible(fn, cancel, discard=None):
+    """Wykonuje blokującą operację sieciową w osobnym wątku, żeby „Przerwij” działało od razu.
+    discard(wynik) sprząta wynik, który przyszedł już po przerwaniu (np. spóźnione połączenie)."""
+    if cancel is None:
+        return fn()
+    cancel.check()
+    done, lock, box = threading.Event(), threading.Lock(), {"abandoned": False}
+
+    def work():
+        try:
+            value = fn()
+            with lock:
+                box["value"] = value
+                late = box["abandoned"]
+            if late and discard:
+                discard(value)
+        except BaseException as e:
+            box["error"] = e
+        finally:
+            done.set()
+
+    threading.Thread(target=work, daemon=True).start()
+    while not done.wait(0.1):
+        if cancel.is_set():
+            with lock:
+                box["abandoned"] = True
+                arrived = "value" in box
+            if arrived and discard:
+                discard(box["value"])
+            raise Cancelled(CANCEL_MSG)
+    if "error" in box:
+        cancel.check()  # błąd wywołany zerwaniem połączenia to też przerwanie
+        raise box["error"]
+    return box["value"]
 
 
 # ---------- SSH ----------
@@ -337,7 +421,13 @@ class FtpClient:
         ftp.timeout = 120
         if ftp.sock:
             ftp.sock.settimeout(120)
-        self.ftp, self._sftp = ftp, None
+        self.ftp, self._sftp, self._data = ftp, None, None
+        open_data = ftp.ntransfercmd
+
+        def ntransfercmd(cmd, rest=None):
+            self._data, size = open_data(cmd, rest)
+            return self._data, size
+        ftp.ntransfercmd = ntransfercmd
         self._transfp_method = PROTOS.get(proto, "FTP")
 
     def open_sftp(self):
@@ -350,6 +440,20 @@ class FtpClient:
 
     def get_transport(self):
         return None
+
+    def abort(self):
+        """Natychmiast zrywa połączenie (bez QUIT - serwer może być w środku transferu)."""
+        for sock in (self._data, self.ftp.sock):
+            if sock is None:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def close(self):
         try:
@@ -451,31 +555,50 @@ def remote_isdir(client, path):
 
 
 # ---------- archiwa ----------
-def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None):
+def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None, cancel=None):
     root = Path(local_dir)
     if not root.is_dir():
         raise ValueError(f"Katalog źródłowy nie istnieje: {local_dir}")
     fd, zip_path = tempfile.mkstemp(suffix=".zip", prefix="smarttransftp_")
     os.close(fd)
     count = 0
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirpath, dirnames, filenames in os.walk(root):
-            rel = Path(dirpath).relative_to(root).as_posix()
-            base = "" if rel == "." else rel + "/"
-            dirnames[:] = [d for d in dirnames
-                           if not any(fnmatch.fnmatch(d, p) for p in exclude_patterns)
-                           and (base + d) not in exclude_dirs]
-            for fn in filenames:
-                if any(fnmatch.fnmatch(fn, p) for p in exclude_patterns):
-                    continue
-                full = Path(dirpath) / fn
-                name = full.relative_to(root).as_posix()
-                zf.write(full, name)
-                if mtimes is not None:
-                    mtimes[name] = full.stat().st_mtime
-                count += 1
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, dirnames, filenames in os.walk(root):
+                check_cancel(cancel)
+                rel = Path(dirpath).relative_to(root).as_posix()
+                base = "" if rel == "." else rel + "/"
+                dirnames[:] = [d for d in dirnames
+                               if not any(fnmatch.fnmatch(d, p) for p in exclude_patterns)
+                               and (base + d) not in exclude_dirs]
+                for fn in filenames:
+                    if any(fnmatch.fnmatch(fn, p) for p in exclude_patterns):
+                        continue
+                    full = Path(dirpath) / fn
+                    name = full.relative_to(root).as_posix()
+                    zip_add(zf, full, name, cancel)
+                    if mtimes is not None:
+                        mtimes[name] = full.stat().st_mtime
+                    count += 1
+    except BaseException:
+        _remove(zip_path)
+        raise
     log(f"Spakowano {count} plików ({os.path.getsize(zip_path) / 1024:.0f} KB).")
     return zip_path
+
+
+def zip_add(zf, path, name, cancel):
+    """Jak zf.write, ale kawałkami - duży plik też da się przerwać."""
+    check_cancel(cancel)
+    info = zipfile.ZipInfo.from_file(path, name)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with open(path, "rb") as src, zf.open(info, "w") as dst:
+        while True:
+            block = src.read(1 << 20)
+            if not block:
+                break
+            dst.write(block)
+            check_cancel(cancel)
 
 
 def is_session_dead(e):
@@ -487,11 +610,14 @@ def is_session_dead(e):
 class _KeepSftp:
     """Opakowanie SFTP: close() nic nie robi - część serwerów (home.pl) pozwala otworzyć kanał SFTP tylko raz."""
 
-    def __init__(self, real):
-        self._real = real
+    def __init__(self, real, cancel=None):
+        self._real, self._cancel = real, cancel
 
     def __getattr__(self, name):
-        return getattr(self._real, name)
+        attr = getattr(self._real, name)
+        if self._cancel is None or not callable(attr):
+            return attr
+        return lambda *a, **k: interruptible(lambda: attr(*a, **k), self._cancel)
 
     def close(self):
         pass
@@ -506,13 +632,18 @@ class _KeepSftp:
 class Conn:
     """Połączenie SSH, które samo łączy się ponownie, gdy serwer zerwie sesję."""
 
-    def __init__(self, ep, password, log):
+    def __init__(self, ep, password, log, cancel=None):
         self.ep, self.pw, self.log, self.client = ep, password, log, None
+        self.cancel = cancel
+        self.temps, self.pids = set(), set()  # do posprzątania po przerwaniu
         self._open()
+        if cancel is not None:
+            cancel.add_hook(self.abort)
 
     def _open(self):
         self._sftp = None
-        self.client = open_ssh(self.ep, self.pw)
+        self.client = interruptible(lambda: open_ssh(self.ep, self.pw), self.cancel,
+                                    discard=lambda client: client.close())
         get_t = getattr(self.client, "get_transport", None)
         t = get_t() if get_t else None
         info = getattr(self.client, "_transfp_method", "")
@@ -524,19 +655,51 @@ class Conn:
                 pass
         self.log(f"Połączono z {self.ep['host']} ({info}).")
 
+    def abort(self):
+        """Zrywa połączenie z innego wątku („Przerwij”)."""
+        client = self.client
+        if isinstance(client, FtpClient):
+            client.abort()
+            return
+        try:
+            client.get_transport().sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
     def _call(self, fn):
         try:
-            return fn()
+            return interruptible(fn, self.cancel)
         except Exception as e:
+            check_cancel(self.cancel)  # po przerwaniu nie łączymy się ponownie
             if not is_session_dead(e):
                 raise
             self.log("Serwer zerwał sesję SSH - łączę ponownie...")
             self.close()
             self._open()
-            return fn()
+            return interruptible(fn, self.cancel)
 
     def run(self, cmd):
         return self._call(lambda: ssh_run(self.client, cmd))
+
+    def run_long(self, cmd, prefix="", data=None):
+        """Jak run, ale dla długich poleceń: zapamiętuje PID, żeby po przerwaniu zatrzymać
+        proces na serwerze. Zwraca (kod, stdout, stderr)."""
+        def go():
+            stdin, out, err = self.client.exec_command(f"{prefix}echo $$; exec {cmd}")
+            first = out.readline()
+            pid = first.strip()
+            if pid.isdigit():
+                self.pids.add(pid)
+                first = ""
+            if data is not None:
+                stdin.write(data)
+                stdin.channel.shutdown_write()
+            text = first + out.read().decode(errors="replace")
+            code = out.channel.recv_exit_status()
+            if code != -1 and not (self.cancel and self.cancel.is_set()):
+                self.pids.discard(pid)
+            return code, text, err.read().decode(errors="replace")
+        return self._call(go)
 
     def sftp(self):
         if getattr(self, "_sftp", None) is not None:
@@ -545,7 +708,7 @@ class Conn:
                 return self._sftp
             except Exception:
                 self._sftp = None
-        self._sftp = _KeepSftp(self._call(lambda: self.client.open_sftp()))
+        self._sftp = _KeepSftp(self._call(lambda: self.client.open_sftp()), self.cancel)
         return self._sftp
 
     def can_exec(self):
@@ -562,23 +725,56 @@ class Conn:
     def is_dir(self, path):
         return self._call(lambda: remote_isdir(self.client, path))
 
-    def exec_stdin(self, cmd, data):
-        def go():
-            stdin, out, _ = self.client.exec_command(cmd)
-            stdin.write(data)
-            stdin.channel.shutdown_write()
-            msg = out.read().decode(errors="replace").strip()
-            return out.channel.recv_exit_status(), msg
-        return self._call(go)
-
     def close(self):
         if getattr(self, "_sftp", None) is not None:
             self._sftp.really_close()
             self._sftp = None
         try:
-            self.client.close()
+            if self.cancel and self.cancel.is_set() and isinstance(self.client, FtpClient):
+                self.client.abort()  # QUIT mógłby zawisnąć na przerwanym transferze
+            else:
+                self.client.close()
         except Exception:
             pass
+
+
+def cleanup_cancelled(conns, log):
+    """Po przerwaniu: na świeżym połączeniu zatrzymuje polecenia i usuwa pliki tymczasowe."""
+    for old in conns:
+        if not (old.temps or old.pids):
+            continue
+        host = old.ep["host"]
+        log(f"Sprzątanie na serwerze {host}...")
+        conn = None
+        try:
+            conn = Conn(old.ep, old.pw, lambda t: None)
+            can_exec = conn.can_exec()
+            if can_exec:
+                for pid in sorted(old.pids):
+                    conn.run(f"kill {pid}")
+            for path in sorted(old.temps):
+                if can_exec:
+                    code, _, err = conn.run(f"rm -f {shlex.quote(path)}")
+                    if code:
+                        raise RuntimeError(err.strip())
+                else:
+                    sftp = conn.sftp()
+                    try:
+                        sftp.remove(path)
+                    except Exception:
+                        try:
+                            sftp.stat(path)
+                        except IOError:
+                            continue  # pliku nie ma - nie było czego usuwać
+                        raise
+                log(f"Usunięto plik tymczasowy: {path}")
+        except Exception as e:
+            left = ", ".join(sorted(old.temps)) or "brak plików, mogło zostać uruchomione polecenie"
+            log(f"Uwaga - nie udało się posprzątać na {host}: {describe_ssh_error(e)}. "
+                f"Sprawdź ręcznie: {left}")
+        finally:
+            if conn:
+                conn.close()
 
 
 def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=(), mtimes=None):
@@ -589,22 +785,27 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
     if not conn.can_exec():
         log("Serwer źródłowy nie pozwala na polecenia (tylko SFTP/FTP) - pobieram pliki pojedynczo...")
         return pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs, mtimes)
+    cancel = conn.cancel
     code, out, err = conn.run("mktemp /tmp/smarttransftp_XXXXXX.tgz")
     if code or not out.strip():
         raise RuntimeError(f"Nie można utworzyć pliku tymczasowego na serwerze: {err.strip()}")
     rtmp = out.strip()
+    conn.temps.add(rtmp)
     ex = " ".join([f"--exclude={q(p)}" for p in exclude_patterns]
                   + [f"--exclude={q('./' + d)}" for d in exclude_dirs])
     fd, local = tempfile.mkstemp(suffix=".tgz", prefix="smarttransftp_")
     os.close(fd)
     try:
         log("Pakowanie katalogu na serwerze źródłowym...")
-        code, _, err = conn.run(f"tar -czf {q(rtmp)} {ex} -C {q(remote_dir)} .")
+        code, _, err = conn.run_long(f"tar -czf {q(rtmp)} {ex} -C {q(remote_dir)} .")
         if code not in (0, 1):  # 1 = pliki zmieniły się w trakcie
             raise RuntimeError(f"tar nie powiódł się: {err.strip()}")
         log("Pobieranie archiwum z serwera źródłowego...")
         sftp = conn.sftp()
-        sftp.get(rtmp, local, callback=lambda d, t: progress(d / t * 100 if t else 100))
+        def got(done, total):
+            check_cancel(cancel)
+            progress(done / total * 100 if total else 100)
+        sftp.get(rtmp, local, callback=got)
         sftp.close()
     except Exception:
         _remove(local)
@@ -612,6 +813,7 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
     finally:
         try:
             conn.run(f"rm -f {q(rtmp)}")
+            conn.temps.discard(rtmp)
         except Exception:
             pass
     return local
@@ -623,6 +825,8 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
     tmp = tempfile.mkdtemp(prefix="smarttransftp_x_")
     warned = {"v": False}
     mtimes = mtimes or {}
+    cancel = conn.cancel
+    sent, current = 0, None
     dated, undated, date_error = 0, 0, None
 
     def chmod(sftp, path, mode):
@@ -633,9 +837,10 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
                 warned["v"] = True
                 log(f"Uwaga - serwer nie pozwolił ustawić uprawnień: {e}")
     try:
-        extract_local(archive, tmp)
+        extract_local(archive, tmp, cancel)
         sftp = conn.sftp()
         for d in dirs:
+            check_cancel(cancel)
             rp = posixpath.join(remote_dir, d)
             try:
                 sftp.stat(rp)
@@ -645,7 +850,10 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
         total = len(files) or 1
         for i, f in enumerate(files, 1):
             rp = posixpath.join(remote_dir, f)
-            sftp.put(os.path.join(tmp, *f.split("/")), rp)
+            check_cancel(cancel)
+            current = rp
+            sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=lambda d, t: check_cancel(cancel))
+            sent, current = sent + 1, None
             chmod(sftp, rp, file_mode)
             if f in mtimes:
                 try:
@@ -656,6 +864,7 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
             else:
                 undated += 1
             progress(i / total * 100)
+        check_cancel(cancel)  # chmod/utime ostatniego pliku mógł zostać przerwany
         sftp.close()
         log(f"Próba ustawienia uprawnień zakończona (pliki {file_mode}, katalogi {dir_mode}).")
         if dated:
@@ -663,6 +872,12 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
         if undated:
             why = f": {date_error}" if date_error else " (brak daty ze źródła)"
             log(f"Uwaga - nie zachowano daty {undated} plików{why}")
+    except Exception:
+        if cancel and cancel.is_set():
+            log(f"Wysłano w całości {sent} z {len(files)} plików.")
+            if current:
+                log(f"Uwaga - ten plik mógł zostać wysłany tylko częściowo: {current}")
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -679,6 +894,7 @@ def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude
             def walk(rdir, rel):
                 nonlocal count
                 for a in sftp.listdir_attr(rdir):
+                    check_cancel(conn.cancel)
                     if any(fnmatch.fnmatch(a.filename, p) for p in exclude_patterns):
                         continue
                     rp = posixpath.join(rdir, a.filename)
@@ -690,8 +906,8 @@ def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude
                         walk(rp, rr)
                     elif stat.S_ISREG(a.st_mode):
                         lp = os.path.join(tmp, "f")
-                        sftp.get(rp, lp)
-                        zf.write(lp, rr)
+                        sftp.get(rp, lp, callback=lambda d, t: check_cancel(conn.cancel))
+                        zip_add(zf, lp, rr, conn.cancel)
                         os.remove(lp)
                         if mtimes is not None:
                             mt = a.st_mtime
@@ -740,14 +956,19 @@ def tar_mtimes(path):
         return {posixpath.normpath(m.name): m.mtime for m in tf.getmembers() if m.isfile()}
 
 
-def extract_local(archive, dest):
+def extract_local(archive, dest, cancel=None):
+    def watched(members):  # przerwanie między plikami - bez urwanych plików
+        for member in members:
+            check_cancel(cancel)
+            yield member
+
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
+            zf.extractall(dest, members=watched(zf.infolist()))
     else:
         with tarfile.open(archive) as tf:
             kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
-            tf.extractall(dest, **kw)
+            tf.extractall(dest, members=watched(tf.getmembers()), **kw)
 
 
 def _remove(path):
@@ -758,10 +979,6 @@ def _remove(path):
 
 
 # ---------- transfer ----------
-class Cancelled(RuntimeError):
-    """Użytkownik anulował transfer."""
-
-
 def confirm_overwrite(ask, log, where, names):
     """Pyta o zgodę, gdy katalog docelowy nie jest pusty."""
     if not names:
@@ -777,7 +994,7 @@ class ExtractError(Exception):
     """Archiwum wysłano, ale rozpakowanie na serwerze się nie powiodło."""
 
 
-def deploy(cfg, passwords, log, progress, ask=None):
+def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
     """cfg: {'source': ep, 'target': ep, 'exclude': str}; passwords: {'source': .., 'target': ..}."""
     src, dst = cfg["source"], cfg["target"]
     exclude = [p.strip() for p in cfg.get("exclude", "").split(",") if p.strip()]
@@ -798,6 +1015,8 @@ def deploy(cfg, passwords, log, progress, ask=None):
     conns, archive = [], None
     mtimes = {}  # ścieżka względna -> data modyfikacji pliku na źródle
     stage = {"v": "start"}
+    touched = False  # czy zaczęliśmy zmieniać pliki w katalogu docelowym
+    cancel = cancel or CancelToken()
     try:
         # 1) źródło -> archiwum lokalne
         if src["type"] == "local":
@@ -805,11 +1024,11 @@ def deploy(cfg, passwords, log, progress, ask=None):
             log("Pakowanie plików...")
             if exdirs:
                 log("Pomijane katalogi: " + ", ".join(exdirs))
-            archive = make_zip(src["local_dir"], exclude, log, exdirs, mtimes)
+            archive = make_zip(src["local_dir"], exclude, log, exdirs, mtimes, cancel)
         else:
             stage["v"] = "łączenie ze źródłem"
             log(f"Łączenie ze źródłem {src['host']}...")
-            c = Conn(src, passwords.get("source"), log)
+            c = Conn(src, passwords.get("source"), log, cancel)
             conns.append(c)
             stage["v"] = "pobieranie archiwum ze źródła"
             if exdirs:
@@ -818,6 +1037,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
                                           progress, exdirs, mtimes)
             if tarfile.is_tarfile(archive) and not zipfile.is_zipfile(archive):
                 mtimes.update(tar_mtimes(archive))
+        cancel.check()
         files, dirs = archive_listing(archive)
         log(f"Do przeniesienia: {len(files)} plików.")
 
@@ -830,13 +1050,15 @@ def deploy(cfg, passwords, log, progress, ask=None):
             confirm_overwrite(ask, log, dst["local_dir"], os.listdir(dst["local_dir"]))
             stage["v"] = "rozpakowywanie lokalne"
             log("Rozpakowywanie do katalogu lokalnego...")
-            extract_local(archive, dst["local_dir"])
+            cancel.check()
+            touched = True
+            extract_local(archive, dst["local_dir"], cancel)
         else:
             q = shlex.quote
             remote_dir = dst["remote_dir"].rstrip("/") or "/"
             stage["v"] = "łączenie z celem"
             log(f"Łączenie z celem {dst['host']}...")
-            conn = Conn(dst, passwords.get("target"), log)
+            conn = Conn(dst, passwords.get("target"), log, cancel)
             conns.append(conn)
             stage["v"] = "sprawdzanie katalogu docelowego"
             if not conn.is_dir(remote_dir):
@@ -854,6 +1076,8 @@ def deploy(cfg, passwords, log, progress, ask=None):
                     if preserve:
                         log("Uwaga: przy wysyłaniu pojedynczym nie zachowuję uprawnień ze źródła - "
                             f"ustawiam pliki {file_mode}, katalogi {dir_mode}.")
+                cancel.check()
+                touched = True
                 upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress,
                                 mtimes)
             else:
@@ -864,22 +1088,30 @@ def deploy(cfg, passwords, log, progress, ask=None):
                     stage["v"] = "wysyłanie archiwum (SFTP)"
                     log("Wysyłanie archiwum...")
                     sftp = conn.sftp()
-                    sftp.put(archive, remote_arc, callback=lambda d, t: progress(d / t * 100 if t else 100))
+
+                    def sent(done, total):
+                        cancel.check()
+                        progress(done / total * 100 if total else 100)
+                    conn.temps.add(remote_arc)
+                    sftp.put(archive, remote_arc, callback=sent)
                     sftp.close()
 
                     stage["v"] = "rozpakowywanie na serwerze"
                     log("Rozpakowywanie na serwerze...")
+                    cancel.check()
+                    touched = True
                     if is_zip:
-                        code, _, e = conn.run(f"unzip -oq {q(remote_arc)} -d {q(remote_dir)}")
+                        code, _, e = conn.run_long(f"unzip -oq {q(remote_arc)} -d {q(remote_dir)}")
                         if code not in (0, 1):  # 1 = ostrzeżenia unzip
                             log("unzip niedostępne/nieudane, próbuję python3...")
-                            code, _, e = conn.run(f"python3 -m zipfile -e {q(remote_arc)} {q(remote_dir)}")
+                            code, _, e = conn.run_long(f"python3 -m zipfile -e {q(remote_arc)} {q(remote_dir)}")
                     else:
                         # -p: zachowaj atrybuty ze źródła; --no-overwrite-dir: nie zmieniaj istniejących katalogów
                         flags = "-xzpf" if preserve else "-xzf"
                         extra = " --no-overwrite-dir" if preserve else ""
-                        code, _, e = conn.run(f"tar {flags} {q(remote_arc)} -C {q(remote_dir)}{extra}")
+                        code, _, e = conn.run_long(f"tar {flags} {q(remote_arc)} -C {q(remote_dir)}{extra}")
                     conn.run(f"rm -f {q(remote_arc)}")
+                    conn.temps.discard(remote_arc)
                     if code not in (0, 1):
                         raise ExtractError(f"Rozpakowanie nie powiodło się: {e.strip()}")
 
@@ -891,8 +1123,11 @@ def deploy(cfg, passwords, log, progress, ask=None):
                     for mode, paths in (() if preserve else ((dir_mode, dirs), (file_mode, files))):
                         if not paths:
                             continue
-                        rc, msg = conn.exec_stdin(f"cd {q(remote_dir)} && xargs -0 chmod {mode} 2>&1",
-                                                  "".join(p + "\0" for p in paths))
+                        rc, msg, _ = conn.run_long(f"xargs -0 chmod {mode} 2>&1",
+                                                   prefix=f"cd {q(remote_dir)} && ",
+                                                   data="".join(p + "\0" for p in paths))
+                        cancel.check()
+                        msg = msg.strip()
                         if rc:
                             log(f"Uwaga - nie wszystkie uprawnienia {mode} ustawiono: {msg[:300]}")
                 except Exception as ex:
@@ -906,6 +1141,7 @@ def deploy(cfg, passwords, log, progress, ask=None):
                             sf = conn.sftp()
                             sf.remove(remote_arc)
                             sf.close()
+                            conn.temps.discard(remote_arc)
                             log("Usunięto archiwum z serwera.")
                         except Exception as e2:
                             log(f"Uwaga - nie udało się usunąć archiwum {remote_arc}: {e2}")
@@ -933,9 +1169,17 @@ def deploy(cfg, passwords, log, progress, ask=None):
                         raise RuntimeError("Przerwano. Archiwum usunięto z serwera, pliki nie zostały wysłane.")
         progress(100)
         log("Gotowe. Transfer zakończony.")
-    except (ValueError, RuntimeError):
-        raise
     except Exception as e:
+        if cancel.is_set():
+            log(f"Przerywanie na etapie „{stage['v']}”...")
+            for c in conns:
+                c.close()
+            cleanup_cancelled(conns, log)
+            log("Uwaga - katalog docelowy mógł zostać zaktualizowany tylko częściowo. "
+                "Uruchom transfer ponownie." if touched else "Pliki w katalogu docelowym nie zostały zmienione.")
+            raise Cancelled(CANCEL_MSG) from e
+        if isinstance(e, (ValueError, RuntimeError)):
+            raise
         raise RuntimeError(
             f"podczas „{stage['v']}”: {describe_ssh_error(e)} [{type(e).__name__}]") from e
     finally:
@@ -1636,6 +1880,9 @@ def run_gui():
         para(("TRANSFERUJ", "b"), " jest aktywny, gdy dane źródła i celu są poprawne i nie wskazują "
              "tego samego miejsca. Katalog jest pakowany, archiwum przesyłane i rozpakowywane na miejscu. "
              "Postęp widać na przycisku, szczegóły w logach.")
+        para("W trakcie transferu obok pojawia się ", ("Przerwij", "b"), ". Program zrywa połączenie, "
+             "zatrzymuje polecenia na serwerze i usuwa swoje pliki tymczasowe. Pliki już skopiowane "
+             "do celu zostają - katalog może być zaktualizowany częściowo, więc uruchom transfer ponownie.")
         para("Nad przyciskiem wybierasz sposób wysyłania na serwer docelowy: ", ("pakowane", "b"),
              " (archiwum rozpakowywane na serwerze, szybciej) albo ", ("pojedyncze pliki", "b"),
              " (bez rozpakowywania na serwerze - przydatne, gdy serwer na to nie pozwala). "
@@ -2236,6 +2483,13 @@ def run_gui():
     send_btn = ProgressButton(send_box, "TRANSFERUJ", lambda: send())
     send_btn.grid(row=1, column=0, sticky="ew")
     themed.append(send_btn.redraw)
+    running = {"cancel": None}  # CancelToken trwającego transferu
+    stop_btn = tk.Button(send_box, text="✖  Przerwij", font=("Segoe UI", 12, "bold"), relief="flat", bd=0,
+                         padx=22, cursor="hand2", bg="#dc2626", fg="#ffffff", activebackground="#7f1d1d",
+                         activeforeground="#ffffff", disabledforeground="#fecaca",
+                         command=lambda: stop())
+    stop_btn.grid(row=1, column=1, sticky="ns", padx=(8, 0))
+    stop_btn.grid_remove()  # widoczny tylko w trakcie transferu
 
     # ----- logi -----
     logrow = ttk.Frame(frm)
@@ -2908,11 +3162,20 @@ def run_gui():
                 elif kind == "update":
                     show_updates(info=val)
                 elif kind == "done":
+                    running["cancel"] = None
+                    stop_btn.grid_remove()
                     send_btn.set_busy(False)
                     send_btn.set_done(bool(val))
         except queue.Empty:
             pass
         root.after(100, pump)
+
+    def stop():
+        token = running["cancel"]
+        if token and not token.is_set():
+            stop_btn.configure(state="disabled", text="Przerywanie...", cursor="arrow")
+            log("Uwaga: przerywam transfer...")
+            token.cancel()
 
     def send():
         if send_btn.done:
@@ -2937,6 +3200,9 @@ def run_gui():
                 messagebox.showwarning(APP_NAME, f"{label}: uzupełnij " + ", ".join(missing))
                 return
         send_btn.set_busy(True)
+        token = running["cancel"] = CancelToken()
+        stop_btn.configure(state="normal", text="✖  Przerwij", cursor="hand2")
+        stop_btn.grid()
         pws = {r: V[r]["password"].get() for r in ROLES}
 
         def ask(text, **kw):
@@ -2949,7 +3215,7 @@ def run_gui():
             success = False
             try:
                 deploy(cfg, pws, lambda t: msgs.put(("log", t)),
-                       lambda p: msgs.put(("progress", p)), ask)
+                       lambda p: msgs.put(("progress", p)), ask, token)
                 success = True
             except Cancelled as e:
                 msgs.put(("log", f"Uwaga: {e}"))

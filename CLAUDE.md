@@ -1,7 +1,8 @@
 # CLAUDE.md — SmartTransFTP
 
 Windows desktop app (Python/Tkinter + paramiko), UI in Polish. One source file: `smarttransftp.py`
-(~2400 lines). Packaged with PyInstaller (`build_exe.bat`). Previously named "transFTP".
+(~2400 lines). Packaged with PyInstaller (onedir) and distributed as an Inno Setup installer (`build_installer.bat`).
+Previously named "transFTP".
 
 ## Zasady pracy z użytkownikiem
 
@@ -48,6 +49,15 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
   Przepływ celu SSH: sprawdź katalog → `confirm_overwrite` → wyślij archiwum → rozpakuj (`unzip`/`python3 -m zipfile`/`tar`)
   → `chmod` przez `xargs`; przy `ExtractError`/`exec_blocked` dwa pytania (wysłać pojedynczo? zostawić archiwum?).
 
+**Aktualizacje (GitHub Releases)** — funkcje na poziomie modułu, testowalne bez GUI (`tests/test_update.py`):
+- `parse_version`, `fetch_latest_release` (API `releases/latest`; asset pasujący do `INSTALLER_RE` = `setup*.exe`),
+  `check_update` (zwraca wydanie tylko gdy nowsze niż `APP_VERSION`), `describe_update_error`.
+- `download_installer` — pobiera do `%TEMP%`, tylko z `UPDATE_DL_PREFIX`, sprawdza rozmiar i SHA-256 (`digest` z API);
+  `launch_installer` — `/SILENT /NORESTART /CLOSEAPPLICATIONS`, odłączony proces; `can_self_install()` — tylko exe (frozen) na Windows.
+- GUI: przycisk „⬆ Aktualizacje” w nagłówku → `show_updates()`; `startup_update_check()` 1,5 s po starcie
+  (wątek, ciche błędy, kolejka `msgs` → `"update"`); `settings["check_updates"]`, `settings["skip_version"]`.
+- Instalator (`installer.iss`): stały `AppId` (NIE ZMIENIAĆ), wpis `[Run]` z `Check: WizardSilent` uruchamia program po cichej aktualizacji.
+
 **GUI (`run_gui()`)** — wszystko w jednej funkcji z domknięciami.
 - Zmienne: `V[role][key]` (`tk.StringVar`) dla `role` ∈ `source|target`.
 - `build_panel(parent, role, title)` — ramka serwera/dysku; po prawej od źródła slot „Pomiń” (`holders["skip"]`).
@@ -88,9 +98,18 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
 - W środowisku bez Tk/paramiko sprawdzano tylko składnię (`python -c "import ast; ast.parse(open('smarttransftp.py', encoding='utf-8').read())"`).
 - Logikę testowano atrapami; `tests/test_ftp_mock.py` stawia lokalny serwer FTP i sprawdza `FtpClient`/`deploy`
   (atrapuje `paramiko` i `tkinter`, więc działa bez nich): `python tests/test_ftp_mock.py`.
-- Na Windowsie: `python smarttransftp.py`, a po zmianach `build_exe.bat` i test exe.
+- `tests/test_update.py` — logika aktualizacji (atrapuje `urlopen`): `python tests/test_update.py`.
+- Na Windowsie: `python smarttransftp.py`, a po zmianach `build_exe.bat` i test programu.
+
+## Wydawanie wersji
+
+1. Podnieś `APP_VERSION`, commit + push. 2. `build_installer.bat` (wymaga Inno Setup 7 lub 6) → `dist\SmartTransFTP-setup.exe`.
+3. GitHub → Releases → nowe wydanie z tagiem `v<wersja>` (np. `v1.14`), opis zmian i plik `SmartTransFTP-setup.exe`.
+Repozytorium musi być publiczne (program pyta API bez logowania). Instalator nie jest podpisany (SmartScreen ostrzega).
+Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerShella: `echo ... >>`).
 
 ## Pomysły na rozwój (nie zlecone)
 
+- Podpis cyfrowy instalatora (certyfikat code signing), by uniknąć ostrzeżenia SmartScreen.
 - Podział pliku na moduły (`core`, `ftp`, `gui`) i testy jednostkowe `deploy`.
 - Niejawny FTPS (990), logowanie agentem SSH, anulowanie trwającego transferu, tryb „tylko zmienione pliki”.

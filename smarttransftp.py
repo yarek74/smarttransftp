@@ -20,16 +20,20 @@ import socket
 import ssl
 import sys
 import stat
+import subprocess
 import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import webbrowser
 import zipfile
 from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.12"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.13"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -975,6 +979,98 @@ def save_settings(settings):
         pass
 
 
+# ---------- aktualizacje (GitHub Releases) ----------
+GITHUB_REPO = "yarek74/smarttransftp"
+UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_DL_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"  # instalator tylko stąd
+INSTALLER_RE = re.compile(r"setup.*\.exe$", re.I)
+
+
+def parse_version(text):
+    """'v1.13' / '1.13' -> (1, 13); None, gdy nie da się odczytać."""
+    m = re.fullmatch(r"\s*v?(\d+(?:\.\d+)*)\s*", text or "", re.I)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def fetch_latest_release(timeout=8):
+    """Najnowsze wydanie z GitHuba jako słownik albo None (brak wydań / nieczytelny numer)."""
+    req = urllib.request.Request(UPDATE_API, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    ver = parse_version(data.get("tag_name"))
+    if not ver or data.get("draft") or data.get("prerelease"):
+        return None
+    asset = next((a for a in data.get("assets", []) if INSTALLER_RE.search(a.get("name", ""))), None)
+    digest = (asset or {}).get("digest") or ""
+    return {"version": ".".join(str(x) for x in ver), "tuple": ver, "page": data.get("html_url") or "",
+            "notes": data.get("body") or "",
+            "url": (asset or {}).get("browser_download_url") or "", "name": (asset or {}).get("name") or "",
+            "size": int((asset or {}).get("size") or 0),
+            "sha256": digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""}
+
+
+def check_update(timeout=8):
+    """Zwraca informacje o nowszym wydaniu albo None, gdy zainstalowana wersja jest aktualna."""
+    info = fetch_latest_release(timeout)
+    cur = parse_version(APP_VERSION)
+    return info if info and cur and info["tuple"] > cur else None
+
+
+def describe_update_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code == 404:
+            return "nie znaleziono wydań w repozytorium (brak wydania albo repozytorium jest prywatne)"
+        if e.code in (403, 429):
+            return "GitHub chwilowo odmawia odpowiedzi (limit zapytań) - spróbuj za godzinę"
+        return f"GitHub zwrócił błąd HTTP {e.code}"
+    if isinstance(e, (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError)):
+        return "brak połączenia z internetem albo z GitHubem"
+    return str(e) or type(e).__name__
+
+
+def download_installer(info, progress=lambda pct: None):
+    """Pobiera instalator do katalogu tymczasowego i sprawdza go; zwraca ścieżkę pliku."""
+    url = info.get("url") or ""
+    if not url.startswith(UPDATE_DL_PREFIX):
+        raise RuntimeError("nieprawidłowy adres instalatora - odmawiam pobrania")
+    dest = os.path.join(tempfile.gettempdir(), f"SmartTransFTP-setup-{info['version']}.exe")
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    h, got = hashlib.sha256(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+            while True:
+                block = r.read(65536)
+                if not block:
+                    break
+                f.write(block)
+                h.update(block)
+                got += len(block)
+                if total:
+                    progress(min(100.0, got / total * 100))
+        if info.get("size") and got != info["size"]:
+            raise RuntimeError(f"pobrano {got} B zamiast {info['size']} B - plik jest niekompletny")
+        if info.get("sha256") and h.hexdigest() != info["sha256"]:
+            raise RuntimeError("suma kontrolna SHA-256 instalatora się nie zgadza - plik odrzucony")
+    except Exception:
+        _remove(dest)
+        raise
+    return dest
+
+
+def launch_installer(path):
+    """Uruchamia instalator (Inno Setup) w tle i bez pytań; program ma się zaraz potem zamknąć."""
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen([path, "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"], creationflags=flags,
+                     close_fds=True)
+
+
+def can_self_install():
+    """Samoinstalacja tylko w zbudowanym exe na Windows (z kodu źródłowego otwieramy stronę wydania)."""
+    return bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
+
+
 PALETTES = {
     "light": dict(BG="#f3f5f9", CARD="#ffffff", FG="#1f2937", MUTED="#6b7280",
                   ACCENT="#2563eb", ACCENT_DARK="#1d4ed8", BORDER="#d1d5db",
@@ -1128,11 +1224,14 @@ def run_gui():
     pw_btn = tk.Button(header, text="", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
                        padx=14, pady=6, cursor="hand2", command=lambda: set_program_password())
     pw_btn.pack(side="right", padx=6, pady=10)
+    upd_btn = tk.Button(header, text="⬆  Aktualizacje", font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
+                        padx=14, pady=6, cursor="hand2", command=lambda: show_updates(check_now=True))
+    upd_btn.pack(side="right", padx=6, pady=10)
 
     def paint_header():
         for w in (header, title_lbl, sub_lbl):
             w.configure(bg=P["HEAD"])
-        for b in (help_btn, theme_btn, pw_btn):
+        for b in (help_btn, theme_btn, pw_btn, upd_btn):
             b.configure(bg=P["HB_BG"], fg=P["HB_FG"], activebackground=P["HB_ACTIVE"],
                         activeforeground=P["HB_FG"], highlightthickness=0)
         theme_btn.configure(text="☾  Ciemny" if ui["mode"] == "light" else "☀  Jasny")
@@ -1185,6 +1284,191 @@ def run_gui():
         apply_theme("dark" if ui["mode"] == "light" else "light")
         settings["theme"] = ui["mode"]
         save_settings(settings)
+
+    # ----- aktualizacje: sprawdzanie na GitHubie, pobranie i uruchomienie instalatora -----
+    upd = {"win": None}
+
+    def show_updates(info=None, check_now=False):
+        """Okno aktualizacji. info - już znalezione wydanie (z automatycznego sprawdzenia)."""
+        if upd["win"] is not None:
+            try:
+                upd["win"].lift()
+                upd["win"].focus_force()
+                return
+            except tk.TclError:
+                upd["win"] = None
+        win = tk.Toplevel(root)
+        upd["win"] = win
+        win.title("Aktualizacje - SmartTransFTP")
+        win.configure(bg=P["BG"])
+        win.transient(root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Zainstalowana wersja: {APP_VERSION}",
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        status = tk.StringVar()
+        ttk.Label(body, textvariable=status, wraplength=520, justify="left").pack(anchor="w", pady=(6, 8))
+        notes = tk.Text(body, width=66, height=9, wrap="word", relief="solid", bd=1,
+                        font=("Segoe UI", 9), state="disabled", bg=P["CARD"], fg=P["FG"])
+        bar = ttk.Progressbar(body, mode="determinate", maximum=100)
+        auto_var = tk.BooleanVar(value=settings.get("check_updates", True))
+
+        def toggle_auto():
+            settings["check_updates"] = auto_var.get()
+            save_settings(settings)
+        ttk.Checkbutton(body, text="Sprawdzaj aktualizacje przy starcie programu", variable=auto_var,
+                        command=toggle_auto).pack(anchor="w", pady=(10, 10), side="bottom")
+        btns = ttk.Frame(body)
+        btns.pack(side="bottom", fill="x")
+        st = {"info": None, "busy": False}
+        q = queue.Queue()
+        check_btn = ttk.Button(btns, text="Sprawdź ponownie")
+        install_btn = ttk.Button(btns, text="Pobierz i zainstaluj")
+        skip_btn = ttk.Button(btns, text="Pomiń tę wersję")
+        close_btn = ttk.Button(btns, text="Zamknij", command=lambda: win.destroy())
+        for b in (close_btn, skip_btn, install_btn, check_btn):
+            b.pack(side="right", padx=(6, 0))
+
+        def set_notes(text):
+            notes.configure(state="normal")
+            notes.delete("1.0", "end")
+            notes.insert("end", text.strip()[:3000] or "(brak opisu zmian)")
+            notes.configure(state="disabled")
+
+        def show_result(res):
+            st["busy"] = False
+            bar.pack_forget()
+            notes.pack_forget()
+            check_btn.state(["!disabled"])
+            install_btn.state(["disabled"])
+            skip_btn.state(["disabled"])
+            if res.get("error"):
+                status.set(f"Nie udało się sprawdzić aktualizacji: {res['error']}.")
+                return
+            inf = res.get("info")
+            st["info"] = inf
+            if not inf:
+                status.set("Masz najnowszą wersję programu.")
+                return
+            status.set(f"Dostępna nowa wersja {inf['version']} (masz {APP_VERSION}).")
+            set_notes("Co nowego:\n\n" + inf["notes"])
+            notes.pack(fill="x", pady=(0, 6), before=btns)
+            skip_btn.state(["!disabled"])
+            if can_self_install() and inf["url"]:
+                install_btn.configure(text="Pobierz i zainstaluj")
+            else:
+                install_btn.configure(text="Otwórz stronę wydania")
+            install_btn.state(["!disabled"] if (inf["url"] or inf["page"]) else ["disabled"])
+
+        def do_check():
+            st["busy"] = True
+            status.set("Sprawdzam dostępność nowej wersji...")
+            check_btn.state(["disabled"])
+            install_btn.state(["disabled"])
+            skip_btn.state(["disabled"])
+
+            def work():
+                try:
+                    q.put(("check", {"info": check_update()}))
+                except Exception as e:
+                    q.put(("check", {"error": describe_update_error(e)}))
+            threading.Thread(target=work, daemon=True).start()
+
+        def do_install():
+            inf = st["info"]
+            if not inf:
+                return
+            if not (can_self_install() and inf["url"]):
+                webbrowser.open(inf["page"] or f"https://github.com/{GITHUB_REPO}/releases/latest")
+                return
+            if send_btn.busy:
+                messagebox.showwarning(APP_NAME, "Trwa transfer - poczekaj na jego zakończenie, "
+                                       "a potem zainstaluj aktualizację.", parent=win)
+                return
+            if not messagebox.askyesno(
+                    APP_NAME, f"Program pobierze wersję {inf['version']}, zamknie się i uruchomi "
+                    "instalator. Po instalacji uruchomi się sam.\n\nKontynuować?", parent=win):
+                return
+            st["busy"] = True
+            for b in (check_btn, install_btn, skip_btn):
+                b.state(["disabled"])
+            status.set("Pobieram instalator...")
+            bar.configure(value=0)
+            bar.pack(fill="x", pady=(0, 6), before=btns)
+
+            def work():
+                try:
+                    path = download_installer(inf, lambda pct: q.put(("pct", pct)))
+                    q.put(("downloaded", path))
+                except Exception as e:
+                    q.put(("dl_error", describe_update_error(e)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def do_skip():
+            if st["info"]:
+                settings["skip_version"] = st["info"]["version"]
+                save_settings(settings)
+            win.destroy()
+
+        def poll():
+            try:
+                while True:
+                    kind, val = q.get_nowait()
+                    if kind == "check":
+                        show_result(val)
+                    elif kind == "pct":
+                        bar.configure(value=val)
+                        status.set(f"Pobieram instalator... {val:.0f}%")
+                    elif kind == "dl_error":
+                        show_result({"info": st["info"]})
+                        status.set(f"Pobieranie nie powiodło się: {val}.")
+                    elif kind == "downloaded":
+                        status.set("Uruchamiam instalator...")
+                        try:
+                            launch_installer(val)
+                        except Exception as e:
+                            show_result({"info": st["info"]})
+                            status.set(f"Nie udało się uruchomić instalatora: {e}")
+                            continue
+                        root.after(300, root.destroy)  # instalator musi móc podmienić pliki programu
+                        return
+            except queue.Empty:
+                pass
+            try:
+                if win.winfo_exists():
+                    win.after(100, poll)
+            except tk.TclError:
+                pass
+
+        def closed(_=None):
+            if upd["win"] is win:
+                upd["win"] = None
+        win.bind("<Destroy>", lambda e: closed() if e.widget is win else None)
+        check_btn.configure(command=do_check)
+        install_btn.configure(command=do_install)
+        skip_btn.configure(command=do_skip)
+        poll()
+        if info is not None:
+            show_result({"info": info})
+        elif check_now:
+            do_check()
+        else:
+            show_result({"info": None})
+        center(win)
+
+    def startup_update_check():
+        if not settings.get("check_updates", True):
+            return
+
+        def work():
+            try:
+                info = check_update()
+            except Exception:
+                return  # sprawdzanie w tle jest ciche
+            if info and info["version"] != settings.get("skip_version"):
+                msgs.put(("update", info))
+        threading.Thread(target=work, daemon=True).start()
 
     def show_help():
         win = tk.Toplevel(root)
@@ -1301,6 +1585,15 @@ def run_gui():
         para("Zestaw (źródło, cel, maski, atrybuty) zapisujesz pod nazwą przyciskiem ", ("Zapisz", "b"),
              ". ", ("Zapisz jako...", "b"), " tworzy kopię pod nową nazwą. Hasła trafiają do "
              "Menedżera poświadczeń Windows (moduł keyring).")
+
+        section("7", "Aktualizacje")
+        para("Przy starcie program w tle sprawdza na GitHubie, czy jest nowsza wersja, i proponuje ją "
+             "zainstalować. Przycisk ", ("Aktualizacje", "b"), " w nagłówku sprawdza ręcznie i pozwala "
+             "wyłączyć sprawdzanie przy starcie albo pominąć daną wersję.")
+        para(("Pobierz i zainstaluj", "b"), " pobiera instalator, sprawdza jego sumę kontrolną, zamyka program "
+             "i uruchamia instalację; po niej program startuje ponownie. Zapisane konfiguracje i hasła zostają. "
+             "Aktualizacja nie rusza się w trakcie trwającego transferu. Uruchomiony z kodu źródłowego program "
+             "tylko otwiera stronę wydania.")
 
         txt.insert("end", "\nMotyw jasny / ciemny przełączysz przyciskiem w nagłówku okna.\n", ("muted",))
         txt.configure(state="disabled")
@@ -2545,6 +2838,8 @@ def run_gui():
                         continue
                     res["v"] = messagebox.askyesno(APP_NAME, text, icon="warning", default="no", parent=root)
                     ev.set()
+                elif kind == "update":
+                    show_updates(info=val)
                 elif kind == "done":
                     send_btn.set_busy(False)
                     send_btn.set_done(bool(val))
@@ -2613,6 +2908,7 @@ def run_gui():
     update_send_state()
     pump()
     log(f"{APP_NAME} {APP_VERSION}")
+    root.after(1500, startup_update_check)
     try:  # minimalny rozmiar okna: całość + co najmniej 3 wiersze logów
         root.update_idletasks()
         root.minsize(min(max(1100, root.winfo_reqwidth()), root.winfo_screenwidth() - 40), root.winfo_reqheight())

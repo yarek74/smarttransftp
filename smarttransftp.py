@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.17"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.18"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -259,6 +259,139 @@ def interruptible(fn, cancel, discard=None):
         cancel.check()  # błąd wywołany zerwaniem połączenia to też przerwanie
         raise box["error"]
     return box["value"]
+
+
+# ---------- postęp ----------
+STALL_AFTER = 15  # s bez nowych bajtów - pokazujemy ostrzeżenie
+
+
+class Meter:
+    """Postęp transferu: do emit() trafia migawka (etap, całość, bieżący plik)."""
+
+    def __init__(self, emit, clock=time.monotonic):
+        self.emit, self.clock = emit or (lambda info: None), clock
+        self._reset("")
+
+    def _reset(self, stage, count=0, size=None):
+        self.s = {"stage": stage, "overall": None, "name": "", "done": 0, "total": 0,
+                  "index": 0, "count": count}
+        self._before, self._all, self._sent_at = 0, size, None
+
+    def _send(self, force=False):
+        now = self.clock()
+        if force or self._sent_at is None or now - self._sent_at >= 0.1:
+            self._sent_at = now
+            self.emit(dict(self.s))
+
+    def _overall(self):
+        s = self.s
+        if self._all:
+            s["overall"] = min(100.0, (self._before + s["done"]) / self._all * 100)
+        elif s["count"] == 1 and s["total"]:
+            s["overall"] = min(100.0, s["done"] / s["total"] * 100)
+
+    def stage(self, text):
+        """Etap bez mierzalnego postępu (albo początek takiego z listą plików o nieznanej długości)."""
+        self._reset(text)
+        self._send(True)
+
+    def batch(self, text, count, size=None):
+        """Etap o znanej liczbie plików i - jeśli znana - łącznej liczbie bajtów."""
+        self._reset(text, count, size)
+        self.s["overall"] = 0.0
+        self._send(True)
+
+    def file(self, name, size=0):
+        self.s.update(name=name, done=0, total=size or 0, index=self.s["index"] + 1)
+        self._send((size or 0) > 100_000)  # większy plik pokaż od razu, nawet gdy zaraz stanie
+
+    def bytes(self, done, total=0):
+        if total:
+            self.s["total"] = total
+        self.s["done"] = done
+        self._overall()
+        self._send(bool(self.s["total"]) and done >= self.s["total"])
+
+    def file_done(self):
+        s = self.s
+        s["done"] = s["total"]
+        self._overall()
+        if s["count"] and not self._all:
+            s["overall"] = s["index"] / s["count"] * 100
+        self._before, last = self._before + s["total"], s["index"] == s["count"]
+        if last:
+            s["overall"] = 100.0
+        self._send(last)
+
+    def finish(self):
+        self._reset("Gotowe")
+        self.s["overall"] = 100.0
+        self._send(True)
+
+
+def as_meter(progress):
+    return progress if isinstance(progress, Meter) else Meter(progress)
+
+
+def format_size(n):
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    unit, div = ("GB", 1024 ** 3) if n >= 1024 ** 3 else ("MB", 1024 ** 2)
+    return f"{n / div:.1f}".replace(".", ",") + " " + unit
+
+
+class ProgressModel:
+    """Zamienia migawki z Meter na napisy i paski przycisku (czas, prędkość, brak postępu)."""
+
+    def __init__(self):
+        self.info, self.stage_start, self.changed_at, self.samples = None, 0.0, 0.0, []
+
+    def update(self, info, now):
+        old = self.info or {}
+        if info["stage"] != old.get("stage"):
+            self.stage_start = now
+        if (info["stage"], info["index"]) != (old.get("stage"), old.get("index")):
+            self.samples, self.changed_at = [(now, info["done"])], now
+        elif info["done"] != old.get("done"):
+            self.changed_at = now
+            self.samples.append((now, info["done"]))
+            while len(self.samples) > 2 and now - self.samples[0][0] > 3:
+                self.samples.pop(0)
+        self.info = info
+
+    def view(self, now):
+        """(linia 1, linia 2, ułamek całości albo None, ułamek pliku albo None)."""
+        i = self.info
+        if not i:
+            return "TRWA TRANSFER PLIKÓW", "", None, None
+        overall = None if i["overall"] is None else i["overall"] / 100
+        parts = [i["stage"]]
+        if overall is not None:
+            parts.append(f"CAŁOŚĆ {i['overall']:.0f}%")
+        if i["count"] > 1:
+            parts.append(f"plik {max(1, i['index'])} z {i['count']}")
+        elif not i["count"] and i["index"]:
+            parts.append(f"plik {i['index']}")
+        if overall is None:
+            secs = int(now - self.stage_start)
+            parts.append(f"{secs // 60}:{secs % 60:02d}")
+        line1 = "  ·  ".join(parts)
+        if not i["name"]:
+            return line1, "", overall, None
+        name = i["name"] if len(i["name"]) <= 55 else "…" + i["name"][-54:]
+        size = format_size(i["done"])
+        if i["total"]:
+            size += " / " + format_size(i["total"])
+        line2 = f"{name}  —  {size}"
+        idle = now - self.changed_at
+        if idle >= STALL_AFTER:
+            line2 += f"  ·  brak postępu od {int(idle)} s"
+        elif len(self.samples) > 1:
+            (t0, b0), (t1, b1) = self.samples[0], self.samples[-1]
+            if t1 - t0 >= 0.5 and b1 > b0:
+                line2 += f"  ·  {format_size((b1 - b0) / (t1 - t0))}/s"
+        part = min(1.0, i["done"] / i["total"]) if i["total"] else None
+        return line1, line2, overall, part
 
 
 # ---------- SSH ----------
@@ -580,7 +713,7 @@ def remote_isdir(client, path):
 
 
 # ---------- archiwa ----------
-def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None, cancel=None):
+def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None, cancel=None, meter=None):
     root = Path(local_dir)
     if not root.is_dir():
         raise ValueError(f"Katalog źródłowy nie istnieje: {local_dir}")
@@ -601,7 +734,7 @@ def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None, can
                         continue
                     full = Path(dirpath) / fn
                     name = full.relative_to(root).as_posix()
-                    zip_add(zf, full, name, cancel)
+                    zip_add(zf, full, name, cancel, meter)
                     if mtimes is not None:
                         mtimes[name] = full.stat().st_mtime
                     count += 1
@@ -612,11 +745,14 @@ def make_zip(local_dir, exclude_patterns, log, exclude_dirs=(), mtimes=None, can
     return zip_path
 
 
-def zip_add(zf, path, name, cancel):
+def zip_add(zf, path, name, cancel, meter=None):
     """Jak zf.write, ale kawałkami - duży plik też da się przerwać."""
     check_cancel(cancel)
     info = zipfile.ZipInfo.from_file(path, name)
     info.compress_type = zipfile.ZIP_DEFLATED
+    if meter:
+        meter.file(name, info.file_size)
+    done = 0
     with open(path, "rb") as src, zf.open(info, "w") as dst:
         while True:
             block = src.read(1 << 20)
@@ -624,6 +760,9 @@ def zip_add(zf, path, name, cancel):
                 break
             dst.write(block)
             check_cancel(cancel)
+            done += len(block)
+            if meter:
+                meter.bytes(done)
 
 
 def is_session_dead(e):
@@ -810,7 +949,8 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
     if not conn.can_exec():
         log("Serwer źródłowy nie pozwala na polecenia (tylko SFTP/FTP) - pobieram pliki pojedynczo...")
         return pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs, mtimes)
-    cancel = conn.cancel
+    cancel, meter = conn.cancel, as_meter(progress)
+    meter.stage("Pakowanie na serwerze źródłowym")
     code, out, err = conn.run("mktemp /tmp/smarttransftp_XXXXXX.tgz")
     if code or not out.strip():
         raise RuntimeError(f"Nie można utworzyć pliku tymczasowego na serwerze: {err.strip()}")
@@ -827,9 +967,12 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
             raise RuntimeError(f"tar nie powiódł się: {err.strip()}")
         log("Pobieranie archiwum z serwera źródłowego...")
         sftp = conn.sftp()
+        meter.batch("Pobieranie archiwum", 1)
+        meter.file("archiwum")
+
         def got(done, total):
             check_cancel(cancel)
-            progress(done / total * 100 if total else 100)
+            meter.bytes(done, total)
         sftp.get(rtmp, local, callback=got)
         sftp.close()
     except Exception:
@@ -850,7 +993,7 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
     tmp = tempfile.mkdtemp(prefix="smarttransftp_x_")
     warned = {"v": False}
     mtimes = mtimes or {}
-    cancel = conn.cancel
+    cancel, meter = conn.cancel, as_meter(progress)
     sent, current = 0, None
     dated, undated, date_error = 0, 0, None
 
@@ -862,6 +1005,7 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
                 warned["v"] = True
                 log(f"Uwaga - serwer nie pozwolił ustawić uprawnień: {e}")
     try:
+        meter.stage("Przygotowanie plików")
         extract_local(archive, tmp, cancel)
         sftp = conn.sftp()
         for d in dirs:
@@ -872,13 +1016,20 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
             except IOError:
                 sftp.mkdir(rp)
                 chmod(sftp, rp, dir_mode)
-        total = len(files) or 1
+        sizes = {f: os.path.getsize(os.path.join(tmp, *f.split("/"))) for f in files}
+        meter.batch("Wysyłanie plików", len(files), sum(sizes.values()))
+
+        def put_progress(done, total):
+            check_cancel(cancel)
+            meter.bytes(done, total)
+
         for i, f in enumerate(files, 1):
             rp = posixpath.join(remote_dir, f)
             if cancel:
                 cancel.begin_file()
             current = rp
-            sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=lambda d, t: check_cancel(cancel))
+            meter.file(f, sizes[f])
+            sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=put_progress)
             sent, current = sent + 1, None
             chmod(sftp, rp, file_mode)
             if f in mtimes:
@@ -889,7 +1040,7 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
                     undated, date_error = undated + 1, date_error or e
             else:
                 undated += 1
-            progress(i / total * 100)
+            meter.file_done()
             # plik (z uprawnieniami i datą) jest kompletny - teraz można spełnić prośbę o przerwanie
             if cancel and cancel.end_file() and i < len(files):
                 cancel.cancel()
@@ -915,6 +1066,8 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
 
 def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude_dirs=(), mtimes=None):
     """Źródło tylko-SFTP: pobiera pliki pojedynczo i pakuje je lokalnie do zip."""
+    meter = as_meter(progress)
+    meter.stage("Pobieranie plików")
     sftp = conn.sftp()
     tmp = tempfile.mkdtemp(prefix="smarttransftp_p_")
     fd, zip_path = tempfile.mkstemp(suffix=".zip", prefix="smarttransftp_")
@@ -937,7 +1090,12 @@ def pull_sftp_archive(conn, remote_dir, exclude_patterns, log, progress, exclude
                         walk(rp, rr)
                     elif stat.S_ISREG(a.st_mode):
                         lp = os.path.join(tmp, "f")
-                        sftp.get(rp, lp, callback=lambda d, t: check_cancel(conn.cancel))
+                        meter.file(rr, a.st_size)
+
+                        def got(done, total):
+                            check_cancel(conn.cancel)
+                            meter.bytes(done, total)
+                        sftp.get(rp, lp, callback=got)
                         zip_add(zf, lp, rr, conn.cancel)
                         os.remove(lp)
                         if mtimes is not None:
@@ -1141,6 +1299,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
     stage = {"v": "start"}
     touched = False  # czy zaczęliśmy zmieniać pliki w katalogu docelowym
     cancel = cancel or CancelToken()
+    meter = as_meter(progress)
     try:
         # 1) źródło -> archiwum lokalne
         if src["type"] == "local":
@@ -1148,17 +1307,19 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
             log("Pakowanie plików...")
             if exdirs:
                 log("Pomijane katalogi: " + ", ".join(exdirs))
-            archive = make_zip(src["local_dir"], exclude, log, exdirs, mtimes, cancel)
+            meter.stage("Pakowanie plików")
+            archive = make_zip(src["local_dir"], exclude, log, exdirs, mtimes, cancel, meter)
         else:
             stage["v"] = "łączenie ze źródłem"
             log(f"Łączenie ze źródłem {src['host']}...")
+            meter.stage("Łączenie ze źródłem")
             c = Conn(src, passwords.get("source"), log, cancel)
             conns.append(c)
             stage["v"] = "pobieranie archiwum ze źródła"
             if exdirs:
                 log("Pomijane katalogi: " + ", ".join(exdirs))
             archive = pull_remote_archive(c, src["remote_dir"].rstrip("/") or "/", exclude, log,
-                                          progress, exdirs, mtimes)
+                                          meter, exdirs, mtimes)
             if tarfile.is_tarfile(archive) and not zipfile.is_zipfile(archive):
                 mtimes.update(tar_mtimes(archive))
         cancel.check()
@@ -1176,12 +1337,14 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
             log("Rozpakowywanie do katalogu lokalnego...")
             cancel.check()
             touched = True
+            meter.stage("Rozpakowywanie")
             extract_local(archive, dst["local_dir"], cancel)
         else:
             q = shlex.quote
             remote_dir = dst["remote_dir"].rstrip("/") or "/"
             stage["v"] = "łączenie z celem"
             log(f"Łączenie z celem {dst['host']}...")
+            meter.stage("Łączenie z celem")
             conn = Conn(dst, passwords.get("target"), log, cancel)
             conns.append(conn)
             stage["v"] = "sprawdzanie katalogu docelowego"
@@ -1194,6 +1357,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
             if changed_only:
                 stage["v"] = "porównywanie plików"
                 log("Porównuję pliki ze stanem na serwerze docelowym...")
+                meter.stage("Porównywanie plików")
                 new, changed, send_dirs = find_changes(conn, archive, remote_dir, files, dirs, mtimes,
                                                        exclude, exdirs, log)
                 confirm_changed(ask, log, f"{dst['host']}:{remote_dir}", changed)
@@ -1207,7 +1371,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                     cancel.check()
                     touched = True
                     upload_via_sftp(conn, archive, remote_dir, send_files, send_dirs, dir_mode, file_mode,
-                                    log, progress, mtimes)
+                                    log, meter, mtimes)
                 else:
                     log("Brak zmian - nic nie trzeba wysyłać.")
             elif getattr(conn.client, "no_exec", False) or not pack:
@@ -1222,7 +1386,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                             f"ustawiam pliki {file_mode}, katalogi {dir_mode}.")
                 cancel.check()
                 touched = True
-                upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress,
+                upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, meter,
                                 mtimes)
             else:
                 remote_arc = None
@@ -1233,15 +1397,19 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                     log("Wysyłanie archiwum...")
                     sftp = conn.sftp()
 
+                    meter.batch("Wysyłanie archiwum", 1)
+                    meter.file(posixpath.basename(remote_arc), os.path.getsize(archive))
+
                     def sent(done, total):
                         cancel.check()
-                        progress(done / total * 100 if total else 100)
+                        meter.bytes(done, total)
                     conn.temps.add(remote_arc)
                     sftp.put(archive, remote_arc, callback=sent)
                     sftp.close()
 
                     stage["v"] = "rozpakowywanie na serwerze"
                     log("Rozpakowywanie na serwerze...")
+                    meter.stage("Rozpakowywanie na serwerze")
                     cancel.check()
                     touched = True
                     if is_zip:
@@ -1260,6 +1428,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                         raise ExtractError(f"Rozpakowanie nie powiodło się: {e.strip()}")
 
                     stage["v"] = "ustawianie uprawnień"
+                    meter.stage("Ustawianie uprawnień")
                     if preserve:
                         log("Zachowano atrybuty plików i katalogów takie jak na serwerze źródłowym.")
                     else:
@@ -1299,7 +1468,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                         stage["v"] = "wysyłanie plików (SFTP)"
                         log("Wysyłam pliki pojedynczo przez SFTP...")
                         upload_via_sftp(conn, archive, remote_dir, files, dirs,
-                                        dir_mode, file_mode, log, progress, mtimes)
+                                        dir_mode, file_mode, log, meter, mtimes)
                     else:
                         keep = ask("Czy pozostawić archiwum na serwerze docelowym?\n\n"
                                    f"{remote_arc}\n\n"
@@ -1311,7 +1480,7 @@ def deploy(cfg, passwords, log, progress, ask=None, cancel=None):
                                 "(serwer nie pozwala go rozpakować).")
                         drop_archive()
                         raise RuntimeError("Przerwano. Archiwum usunięto z serwera, pliki nie zostały wysłane.")
-        progress(100)
+        meter.finish()
         log("Gotowe. Transfer zakończony.")
     except Exception as e:
         if cancel.is_set():
@@ -2024,6 +2193,9 @@ def run_gui():
         para(("TRANSFERUJ", "b"), " jest aktywny, gdy dane źródła i celu są poprawne i nie wskazują "
              "tego samego miejsca. Katalog jest pakowany, archiwum przesyłane i rozpakowywane na miejscu. "
              "Postęp widać na przycisku, szczegóły w logach.")
+        para("Na przycisku widać etap i postęp całości, a niżej bieżący plik: przesłane KB/MB, prędkość "
+             "i cienki pasek. Gdy postępu nie da się zmierzyć (np. rozpakowywanie na serwerze), pasek "
+             "się przesuwa i liczony jest czas. Po 15 s bez nowych danych pojawia się „brak postępu”.")
         para("W trakcie transferu obok pojawia się ", ("Przerwij", "b"), ". Program zrywa połączenie, "
              "zatrzymuje polecenia na serwerze i usuwa swoje pliki tymczasowe. Pliki już skopiowane "
              "do celu zostają - katalog może być zaktualizowany częściowo, więc uruchom transfer ponownie.")
@@ -2564,9 +2736,10 @@ def run_gui():
     # ----- przycisk TRANSFERUJ z paskiem postępu w tle -----
     class ProgressButton(tk.Canvas):
         def __init__(self, master, text, command):
-            super().__init__(master, height=56, highlightthickness=0, bd=0, cursor="hand2")
+            super().__init__(master, height=62, highlightthickness=0, bd=0, cursor="hand2")
             self.idle_text, self.command = text, command
-            self.busy, self.pct, self.hover, self.enabled = False, 0.0, False, True
+            self.busy, self.hover, self.enabled = False, False, True
+            self.model, self.ticking = ProgressModel(), False
             self.done = False
             self.bind("<Configure>", lambda e: self.redraw())
             self.bind("<Enter>", lambda e: self._hover(True))
@@ -2583,8 +2756,11 @@ def run_gui():
                 self.redraw()
 
         def set_busy(self, busy):
-            self.busy, self.pct = busy, 0.0
+            self.busy, self.model = busy, ProgressModel()
             self.done = False
+            if busy and not self.ticking:
+                self.ticking = True
+                self.after(200, self._tick)
             self._cursor()
             self.redraw()
 
@@ -2597,19 +2773,44 @@ def run_gui():
         def _cursor(self):
             self.configure(cursor="hand2" if (self.enabled and not self.busy) else "arrow")
 
-        def set_progress(self, pct):
-            self.pct = max(0.0, min(100.0, float(pct)))
+        def set_progress(self, info):
+            self.model.update(info, time.monotonic())
+
+        def _tick(self):  # odświeża czas, prędkość i ruchomy pasek, także gdy nic nie przychodzi
+            if not self.busy:
+                self.ticking = False
+                return
             self.redraw()
+            self.after(100, self._tick)
+
+        def _draw_progress(self, w, h):
+            now = time.monotonic()
+            line1, line2, overall, part = self.model.view(now)
+            self.create_rectangle(0, 0, w, h, fill=P["BUSY_BASE"], outline="")
+            if overall is not None:
+                self.create_rectangle(0, 0, w * overall, h - 7, fill=P["BUSY_FILL"], outline="")
+            self.create_rectangle(0, h - 7, w, h, fill="#0f172a", outline="")
+            if part is not None:
+                self.create_rectangle(0, h - 7, w * part, h, fill="#93c5fd", outline="")
+            else:  # nieznany postęp - przesuwający się odcinek pokazuje, że program pracuje
+                seg = w * 0.18
+                x = (now * 0.6 % 1) * (w + seg) - seg
+                self.create_rectangle(x, h - 7, x + seg, h, fill="#93c5fd", outline="")
+            mid = (h - 7) / 2
+            if line2:
+                self.create_text(w / 2, mid - 11, text=line1, fill="#ffffff", font=("Segoe UI", 11, "bold"))
+                self.create_text(w / 2, mid + 11, text=line2, fill="#ffffff", font=("Segoe UI", 10))
+            else:
+                self.create_text(w / 2, mid, text=line1, fill="#ffffff", font=("Segoe UI", 12, "bold"))
 
         def redraw(self):
             self.delete("all")
             w, h = self.winfo_width(), self.winfo_height()
             self.configure(bg=P["BG"])
             if self.busy:
-                self.create_rectangle(0, 0, w, h, fill=P["BUSY_BASE"], outline="")
-                self.create_rectangle(0, 0, w * self.pct / 100, h, fill=P["BUSY_FILL"], outline="")
-                text = "TRWA TRANSFER PLIKÓW"
-            elif not self.enabled:
+                self._draw_progress(w, h)
+                return
+            if not self.enabled:
                 self.create_rectangle(0, 0, w, h, fill=P["BTN"], outline="")
                 text = self.idle_text
             elif self.done:
@@ -2620,7 +2821,7 @@ def run_gui():
                 fill = P["ACCENT_DARK"] if self.hover else P["ACCENT"]
                 self.create_rectangle(0, 0, w, h, fill=fill, outline="")
                 text = self.idle_text
-            color = P["MUTED"] if (not self.enabled and not self.busy) else "#ffffff"
+            color = P["MUTED"] if not self.enabled else "#ffffff"
             self.create_text(w / 2, h / 2, text=text, fill=color, font=("Segoe UI", 13, "bold"))
 
     send_box = ttk.Frame(frm)

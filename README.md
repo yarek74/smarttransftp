@@ -21,6 +21,7 @@ Interfejs jest po polsku.
 - Ostrzeżenie, gdy katalog docelowy nie jest pusty (pliki mogą zostać nadpisane).
 - Automatyczne sprawdzanie danych serwera i katalogu, ponowne łączenie po zerwaniu sesji.
 - Tryb „tylko zmienione pliki” (porównanie rozmiaru i daty; niczego nie usuwa na serwerze).
+- Postęp całości i bieżącego pliku (KB/MB, prędkość) na przycisku.
 - Przycisk „Przerwij” w trakcie transferu (zamyka połączenie i usuwa pliki tymczasowe; przy wysyłaniu pojedynczych plików najpierw kończy bieżący).
 - Hasło programu (chroni wczytywanie/nadpisywanie konfiguracji i transfer).
 - Aktualizacje: program sam sprawdza GitHub Releases i proponuje instalację nowej wersji.
@@ -92,6 +93,7 @@ SmartScreen może pokazać ostrzeżenie. Uruchomiony z kodu źródłowego progra
 | `tools/get_version.py` | wypisuje `APP_VERSION` (dla skryptów budowania) |
 | `requirements.txt` | zależności |
 | `tests/test_ftp_mock.py` | test klienta FTP na lokalnym, atrapowym serwerze |
+| `tests/test_progress.py` | test postępu transferu |
 | `tests/test_changed.py` | test trybu „tylko zmienione pliki” |
 | `tests/test_cancel.py` | test przerywania transferu na każdym etapie |
 | `tests/test_update.py` | test logiki aktualizacji (bez sieci) |

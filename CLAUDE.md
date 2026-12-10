@@ -54,6 +54,9 @@ inny rozmiar lub data różna o > 2 s (albo nieznana); zawsze pojedynczo (`uploa
 na celu: **nigdy nie kasować**, tylko log (ustalenie z użytkownikiem). W tym trybie zamiast `confirm_overwrite` jest
 `confirm_changed` po porównaniu: okno z listą nadpisywanych plików, a gdy nic nie będzie nadpisane — brak pytania.
 
+**Postęp** — `progress` w `deploy` dostaje słownik z `Meter` (etap, całość, plik, bajty); `ProgressModel` (bez Tk,
+testowalny) robi z niego napisy, prędkość i „brak postępu od N s”; `ProgressButton` odświeża się co 100 ms.
+
 **Przerywanie** — `CancelToken` (`deploy(..., cancel=)`), `Cancelled`, `interruptible()` (blokujące operacje sieciowe
 w wątku pomocniczym), `Conn.abort()`, `Conn.run_long()` (zapamiętuje PID), `Conn.temps/pids` + `cleanup_cancelled()`
 (świeże połączenie: `kill`, usunięcie plików tymczasowych). Nowa długa operacja musi sprawdzać `check_cancel`.
@@ -110,6 +113,7 @@ Przy wysyłaniu pojedynczych plików na serwer przerwanie jest dwustopniowe (`re
 - W środowisku bez Tk/paramiko sprawdzano tylko składnię (`python -c "import ast; ast.parse(open('smarttransftp.py', encoding='utf-8').read())"`).
 - Logikę testowano atrapami; `tests/test_ftp_mock.py` stawia lokalny serwer FTP i sprawdza `FtpClient`/`deploy`
   (atrapuje `paramiko` i `tkinter`, więc działa bez nich): `python tests/test_ftp_mock.py`.
+- `tests/test_progress.py` — `Meter`/`ProgressModel`.
 - `tests/test_changed.py` — tylko zmienione pliki (lokalny serwer FTP + atrapa SFTP).
 - `tests/test_cancel.py` — przerywanie na każdym etapie (atrapy): `python tests/test_cancel.py`.
 - `tests/test_update.py` — logika aktualizacji (atrapuje `urlopen`): `python tests/test_update.py`.
@@ -124,11 +128,11 @@ Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerS
 
 ## Stan projektu
 
-Wersja **1.17** (tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+Wersja **1.18** (postęp plików na przycisku, niesprawdzony w GUI; tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
 okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
 dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
 Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
-Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.17` na GitHubie (1.16 opublikowane).
+Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.18` na GitHubie.
 
 ## Lista do zrobienia (następny: punkt 3)
 

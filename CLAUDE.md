@@ -29,6 +29,14 @@ Kolejność w pliku: stałe → konfiguracje → SSH/FTP → archiwa → `deploy
   "advanced": {"file_mode": "660", "dir_mode": "770", "preserve": false, "pack": true, "changed": false}}`; `ep.type` ∈ `local|server`,
   `ep.proto` ∈ `sftp|ftp|ftps|ftps_nv`.
 
+**Eksport/import konfiguracji** — `export_configs(path, configs, names=None)` i `read_import_file(path)` (poziom modułu);
+plik `{"app", "version", "configs": {nazwa: cfg}, "passwords"?}`, import przyjmuje też zwykły `configs.json`.
+Hasła do serwerów (z keyring) tylko na życzenie, w sekcji `passwords` **zaszyfrowane hasłem do pliku**
+(PBKDF2-SHA256 `PW_KDF_ITER` + Fernet z `cryptography`; `import_has_passwords`, `read_import_passwords`); nigdy jawnym tekstem
+(ustalenie z użytkownikiem). Hasło do pliku zapomniane = brak odzysku; Anuluj przy pytaniu = import bez haseł.
+GUI: przyciski „Eksportuj...” / „Importuj...” w sekcji Konfiguracje; eksport i nadpisanie przy imporcie wymagają hasła programu;
+przy powtórzonych nazwach pytanie Tak (nadpisz) / Nie (pomiń) / Anuluj. `cryptography.fernet` jest w `hiddenimports` w .spec.
+
 **Połączenia**
 - `open_ssh(ep, password, timeout)` — dla `is_ftp(ep)` zwraca `FtpClient`, inaczej `paramiko.SSHClient`
   (hasło, potem fallback keyboard-interactive `_connect_interactive`; `banner_timeout/auth_timeout` ≥ 60 s).
@@ -117,6 +125,8 @@ Przy wysyłaniu pojedynczych plików na serwer przerwanie jest dwustopniowe (`re
 - `tests/test_changed.py` — tylko zmienione pliki (lokalny serwer FTP + atrapa SFTP).
 - `tests/test_cancel.py` — przerywanie na każdym etapie (atrapy): `python tests/test_cancel.py`.
 - `tests/test_update.py` — logika aktualizacji (atrapuje `urlopen`): `python tests/test_update.py`.
+- `tests/test_configs_io.py` — eksport/import konfiguracji: `python tests/test_configs_io.py`.
+- `tests/test_changed.py` na Windowsie bez uprawnień do symlinków kończy się błędem `os.symlink` (WinError 1314) — to środowisko, nie kod.
 - Na Windowsie: `python smarttransftp.py`, a po zmianach `build_exe.bat` i test programu.
 
 ## Wydawanie wersji
@@ -128,11 +138,11 @@ Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerS
 
 ## Stan projektu
 
-Wersja **1.18** (postęp plików na przycisku, niesprawdzony w GUI; tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+Wersja **1.20** (eksport/import konfiguracji z opcjonalnymi zaszyfrowanymi hasłami, niesprawdzony w GUI; 1.18: postęp plików na przycisku, niesprawdzony w GUI; tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
 okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
 dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
 Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
-Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.18` na GitHubie.
+Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.20` na GitHubie.
 
 ## Lista do zrobienia (następny: punkt 3)
 

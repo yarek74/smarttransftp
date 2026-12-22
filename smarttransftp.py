@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.18"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.20"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -127,6 +127,96 @@ def save_configs(configs):
     tmp = CONFIG_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(configs, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(CONFIG_FILE)
+
+
+PW_KDF_ITER = 390_000  # PBKDF2-HMAC-SHA256 przy szyfrowaniu haseł w pliku eksportu
+
+
+def _pw_fernet(passphrase, salt, iterations):
+    import base64
+    from cryptography.fernet import Fernet
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iterations, dklen=32)
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def export_configs(path, configs, names=None, passwords=None, passphrase=None):
+    """Zapisuje konfiguracje do pliku JSON.
+
+    Hasła do serwerów ({nazwa: {rola: hasło}}) trafiają do pliku tylko razem z `passphrase`
+    i są szyfrowane (PBKDF2 + Fernet); bez `passphrase` plik nie zawiera żadnych haseł."""
+    chosen = {n: configs[n] for n in (names if names is not None else configs) if n in configs}
+    data = {"app": APP_NAME, "version": APP_VERSION, "configs": chosen}
+    pw = {n: {r: v for r, v in roles.items() if v} for n, roles in (passwords or {}).items() if n in chosen}
+    pw = {n: roles for n, roles in pw.items() if roles}
+    if pw and passphrase:
+        salt = secrets.token_bytes(16)
+        token = _pw_fernet(passphrase, salt, PW_KDF_ITER).encrypt(json.dumps(pw, ensure_ascii=False).encode("utf-8"))
+        import base64
+        data["passwords"] = {"kdf": "pbkdf2-sha256", "iter": PW_KDF_ITER,
+                             "salt": base64.b64encode(salt).decode("ascii"), "data": token.decode("ascii")}
+    Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return len(chosen)
+
+
+def _load_export_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"Nie można odczytać pliku: {e}") from e
+
+
+def import_has_passwords(path):
+    """True, jeśli plik eksportu zawiera zaszyfrowane hasła."""
+    try:
+        raw = _load_export_json(path)
+    except ValueError:
+        return False
+    return isinstance(raw, dict) and isinstance(raw.get("passwords"), dict)
+
+
+def read_import_passwords(path, passphrase):
+    """Odszyfrowuje hasła z pliku eksportu: {nazwa: {rola: hasło}}. ValueError przy złym haśle/pliku."""
+    raw = _load_export_json(path)
+    blk = raw.get("passwords") if isinstance(raw, dict) else None
+    if not isinstance(blk, dict):
+        return {}
+    try:
+        import base64
+        from cryptography.fernet import InvalidToken
+        salt = base64.b64decode(blk["salt"])
+        iterations = int(blk["iter"])
+        if not 1 <= iterations <= 5_000_000:
+            raise ValueError("zła liczba iteracji")
+        plain = _pw_fernet(passphrase, salt, iterations).decrypt(blk["data"].encode("ascii"))
+        data = json.loads(plain.decode("utf-8"))
+    except InvalidToken:
+        raise ValueError("Nieprawidłowe hasło do pliku.") from None
+    except ImportError:
+        raise ValueError("Brak modułu cryptography - nie można odszyfrować haseł.") from None
+    except (KeyError, TypeError, ValueError, UnicodeError) as e:
+        raise ValueError(f"Uszkodzona sekcja haseł w pliku: {e}") from e
+    return {n: {r: v for r, v in roles.items() if r in ROLES and isinstance(v, str) and v}
+            for n, roles in data.items() if isinstance(n, str) and isinstance(roles, dict)}
+
+
+def read_import_file(path):
+    """Wczytuje plik eksportu (albo zwykły configs.json). Zwraca {nazwa: cfg}; ValueError przy złym pliku."""
+    raw = _load_export_json(path)
+    if isinstance(raw, dict) and isinstance(raw.get("configs"), dict):
+        raw = raw["configs"]
+    if not isinstance(raw, dict):
+        raise ValueError("To nie jest plik konfiguracji SmartTransFTP.")
+    out = {}
+    for name, cfg in raw.items():
+        if isinstance(name, str) and name.strip() and isinstance(cfg, dict) \
+                and ("source" in cfg or "host" in cfg or "local_dir" in cfg):
+            try:
+                out[name.strip()] = normalize_cfg(cfg)
+            except (TypeError, ValueError):
+                pass
+    if not out:
+        raise ValueError("W pliku nie znaleziono żadnych konfiguracji.")
+    return out
 
 
 def get_password(name, role, user, host):
@@ -2224,6 +2314,11 @@ def run_gui():
         para("Zestaw (źródło, cel, maski, atrybuty) zapisujesz pod nazwą przyciskiem ", ("Zapisz", "b"),
              ". ", ("Zapisz jako...", "b"), " tworzy kopię pod nową nazwą. Hasła trafiają do "
              "Menedżera poświadczeń Windows (moduł keyring).")
+        para(("Eksportuj...", "b"), " zapisuje wszystkie zapisane konfiguracje do pliku JSON (np. na inny komputer), ",
+             ("Importuj...", "b"), " wczytuje taki plik; przy powtórzonych nazwach pytasz, czy je nadpisać. "
+             "Przy eksporcie możesz dołączyć hasła do serwerów - są szyfrowane hasłem do pliku, które podajesz "
+             "i które jest potrzebne przy imporcie (bez niego hasła nie do odczytania; zapomnianego hasła "
+             "nie da się odzyskać). Plik bez haseł wymaga ich ponownego wpisania po imporcie.")
 
         section("7", "Aktualizacje")
         para("Przy starcie program w tle sprawdza na GitHubie, czy jest nowsza wersja, i proponuje ją "
@@ -2257,6 +2352,8 @@ def run_gui():
     cbtns.grid(row=1, column=2, sticky="e", padx=(12, 0), pady=(2, 0))
     ttk.Button(cbtns, text="Zapisz", command=lambda: save()).pack(side="left", padx=(0, 4))
     ttk.Button(cbtns, text="Zapisz jako...", command=lambda: save_as()).pack(side="left", padx=4)
+    ttk.Button(cbtns, text="Eksportuj...", command=lambda: export_cfgs()).pack(side="left", padx=4)
+    ttk.Button(cbtns, text="Importuj...", command=lambda: import_cfgs()).pack(side="left", padx=4)
     ttk.Button(cbtns, text="Usuń", style="Danger.TButton", command=lambda: delete()).pack(side="left", padx=(4, 0))
 
     # ----- środek: ŹRÓDŁO  [strzałka / Zamień]  CEL -----
@@ -3422,6 +3519,105 @@ def run_gui():
             combo["values"] = sorted(configs)
             combo.set("")
             sel["v"] = ""
+
+    def export_cfgs():
+        if not configs:
+            messagebox.showinfo(APP_NAME, "Nie ma jeszcze zapisanych konfiguracji do wyeksportowania.")
+            return
+        if not require_password("Eksport konfiguracji."):
+            return
+        pws, phrase = {}, None
+        for name, cfg in configs.items():
+            for r in ROLES:
+                if cfg[r]["type"] == "server":
+                    pw = get_password(name, r, cfg[r]["user"], cfg[r]["host"])
+                    if pw:
+                        pws.setdefault(name, {})[r] = pw
+        if pws and messagebox.askyesno(
+                APP_NAME, "Dołączyć do pliku hasła do serwerów?\n\n"
+                          "Zostaną zaszyfrowane hasłem, które teraz podasz - bez niego nie da się ich odczytać.\n"
+                          "Nie - plik będzie bez haseł.", icon="question", default="no"):
+            phrase = simpledialog.askstring(
+                APP_NAME, f"Hasło do pliku (min. {MIN_PASSWORD} znaki).\nZapamiętaj je - będzie potrzebne przy imporcie:",
+                show="*", parent=root)
+            if phrase is None:
+                return
+            if len(phrase) < MIN_PASSWORD:
+                messagebox.showwarning(APP_NAME, f"Hasło musi mieć co najmniej {MIN_PASSWORD} znaki.")
+                return
+            if simpledialog.askstring(APP_NAME, "Powtórz hasło do pliku:", show="*", parent=root) != phrase:
+                messagebox.showwarning(APP_NAME, "Hasła się różnią - eksport przerwany.")
+                return
+        path = filedialog.asksaveasfilename(
+            title="Eksportuj konfiguracje", defaultextension=".json", initialfile="smarttransftp-konfiguracje.json",
+            filetypes=[("Konfiguracje SmartTransFTP", "*.json"), ("Wszystkie pliki", "*.*")])
+        if not path:
+            return
+        try:
+            n = export_configs(path, configs, passwords=pws if phrase else None, passphrase=phrase)
+        except ImportError:
+            messagebox.showerror(APP_NAME, "Brak modułu cryptography - nie można zaszyfrować haseł.")
+            return
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Nie udało się zapisać pliku:\n{e}")
+            return
+        log(f"Wyeksportowano konfiguracje ({n}) do: {path}. "
+            + ("Hasła do serwerów są w pliku zaszyfrowane." if phrase else "Hasła do serwerów nie są w pliku."))
+
+    def import_cfgs():
+        path = filedialog.askopenfilename(
+            title="Importuj konfiguracje",
+            filetypes=[("Konfiguracje SmartTransFTP", "*.json"), ("Wszystkie pliki", "*.*")])
+        if not path:
+            return
+        try:
+            incoming = read_import_file(path)
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        clash = sorted(n for n in incoming if n in configs)
+        overwrite = False
+        if clash:
+            shown = "\n".join(clash[:15]) + (f"\n… i {len(clash) - 15} więcej" if len(clash) > 15 else "")
+            ans = messagebox.askyesnocancel(
+                APP_NAME, f"Konfiguracje o tych nazwach już istnieją ({len(clash)}):\n\n{shown}\n\n"
+                          "Tak - nadpisz je\nNie - pomiń je i dodaj tylko nowe\nAnuluj - przerwij import",
+                icon="warning", default="no")
+            if ans is None:
+                return
+            overwrite = ans
+            if overwrite and not require_password("Nadpisanie konfiguracji przy imporcie."):
+                return
+        pws = {}
+        if import_has_passwords(path):
+            while True:
+                phrase = simpledialog.askstring(
+                    APP_NAME, "Plik zawiera zaszyfrowane hasła do serwerów.\n\n"
+                              "Podaj hasło do pliku (Anuluj - importuj bez haseł):", show="*", parent=root)
+                if phrase is None:
+                    break
+                try:
+                    pws = read_import_passwords(path, phrase)
+                    break
+                except ValueError as e:
+                    messagebox.showwarning(APP_NAME, str(e))
+        added = skipped = saved_pw = 0
+        for name, cfg in incoming.items():
+            if name in configs and not overwrite:
+                skipped += 1
+                continue
+            configs[name] = cfg
+            added += 1
+            for r in ROLES:
+                if cfg[r]["type"] == "server" and pws.get(name, {}).get(r):
+                    set_password(name, r, cfg[r]["user"], cfg[r]["host"], pws[name][r])
+                    saved_pw += 1
+        if added:
+            save_configs(configs)
+            combo["values"] = sorted(configs)
+        log(f"Zaimportowano konfiguracje: {added}" + (f", pominięto istniejące: {skipped}" if skipped else "")
+            + (f". Zapisano hasła do serwerów: {saved_pw}." if saved_pw
+               else ". Hasła do serwerów trzeba wpisać ponownie i zapisać konfigurację."))
 
     # ----- logi i transfer -----
     def log(text):

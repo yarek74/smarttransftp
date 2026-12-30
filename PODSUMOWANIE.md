@@ -6,6 +6,8 @@
 - Wydanie `v1.21` opublikowane na GitHubie z plikiem `SmartTransFTP-setup.exe`; program widzi je jako najnowsze.
 - GitHub CLI zainstalowany i zalogowany (konto `yarek74`), można dodawać wydania z terminala.
 
+Poprawka `EOFError` (1.21) sprawdzona przez użytkownika: po zerwaniu połączenia program łączy się ponownie i wysyła dalej.
+
 ## Zrobione
 
 | Wersja | Zmiana |
@@ -22,7 +24,6 @@ Ustalona zasada pracy: przed pierwszą zmianą w kodzie `git pull` (zapisana w `
 
 ## Do sprawdzenia
 
-- Poprawka `EOFError` (1.21) przeszła testy na atrapach, ale nie była potwierdzona na prawdziwym serwerze.
 - Pobranie i instalacja aktualizacji z poziomu programu do 1.21.
 - Wygląd okien po zmianach (GUI testuje użytkownik).
 - `tests/test_changed.py` na tym komputerze zatrzymuje się na `os.symlink` (brak uprawnień Windows),

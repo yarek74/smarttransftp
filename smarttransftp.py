@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 APP_NAME = "SmartTransFTP"
 OLD_APP_NAME = "transFTP"  # poprzednia nazwa - do przeniesienia konfiguracji i haseł
-APP_VERSION = "1.20"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
+APP_VERSION = "1.21"  # A.BB: A - główna (tylko na życzenie), BB - kolejna zmiana (dwie cyfry)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "configs.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -742,6 +742,8 @@ def open_ssh(ep, password, timeout=20):
 
 
 def describe_ssh_error(e):
+    if isinstance(e, EOFError):
+        return "serwer zerwał połączenie"
     if isinstance(e, ssl.SSLCertVerificationError):
         return ("nie udało się zweryfikować certyfikatu serwera FTPS - jeśli ufasz temu serwerowi, "
                 "wybierz protokół „FTPS (bez weryfikacji certyfikatu)”")
@@ -979,6 +981,10 @@ class Conn:
     def is_dir(self, path):
         return self._call(lambda: remote_isdir(self.client, path))
 
+    def reconnect(self):
+        self.close()
+        self._open()
+
     def close(self):
         if getattr(self, "_sftp", None) is not None:
             self._sftp.really_close()
@@ -1077,6 +1083,10 @@ def pull_remote_archive(conn, remote_dir, exclude_patterns, log, progress, exclu
     return local
 
 
+UPLOAD_TRIES = 5      # tyle prób na jeden plik, gdy serwer zrywa sesję
+RETRY_PAUSE = 2.0     # sekundy; rośnie z każdą kolejną próbą
+
+
 def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode, log, progress,
                     mtimes=None):
     """Wysyła pliki pojedynczo; ustawia uprawnienia i daty modyfikacji ze źródła (mtimes)."""
@@ -1091,21 +1101,55 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
         try:
             sftp.chmod(path, int(mode, 8))
         except Exception as e:
+            if is_session_dead(e):
+                raise
             if not warned["v"]:
                 warned["v"] = True
                 log(f"Uwaga - serwer nie pozwolił ustawić uprawnień: {e}")
+    link = {"sftp": None, "lost": False}
+
+    def resilient(step):
+        """Wykonuje step(sftp); po zerwaniu sesji łączy się od nowa i powtarza całą operację."""
+        for attempt in range(1, UPLOAD_TRIES + 1):
+            try:
+                if link["lost"]:
+                    conn.reconnect()
+                    link["lost"] = False
+                if link["sftp"] is None:
+                    link["sftp"] = conn.sftp()
+                return step(link["sftp"])
+            except Exception as e:
+                check_cancel(cancel)
+                # po zerwaniu także nieudane ponowne łączenie jest kolejną próbą
+                if not (link["lost"] or is_session_dead(e)) or attempt == UPLOAD_TRIES:
+                    raise
+                link.update(sftp=None, lost=True)
+                log(f"Uwaga - serwer zerwał połączenie, łączę ponownie "
+                    f"(próba {attempt + 1} z {UPLOAD_TRIES})...")
+                pause = RETRY_PAUSE * attempt
+                if cancel:
+                    cancel.wait(pause)
+                    cancel.check()
+                else:
+                    time.sleep(pause)
+
+    def make_dir(sftp, rp):
+        try:
+            sftp.stat(rp)
+        except IOError as e:
+            if is_session_dead(e):
+                raise
+            sftp.mkdir(rp)
+        else:
+            return
+        chmod(sftp, rp, dir_mode)
+
     try:
         meter.stage("Przygotowanie plików")
         extract_local(archive, tmp, cancel)
-        sftp = conn.sftp()
         for d in dirs:
             check_cancel(cancel)
-            rp = posixpath.join(remote_dir, d)
-            try:
-                sftp.stat(rp)
-            except IOError:
-                sftp.mkdir(rp)
-                chmod(sftp, rp, dir_mode)
+            resilient(lambda sftp: make_dir(sftp, posixpath.join(remote_dir, d)))
         sizes = {f: os.path.getsize(os.path.join(tmp, *f.split("/"))) for f in files}
         meter.batch("Wysyłanie plików", len(files), sum(sizes.values()))
 
@@ -1119,24 +1163,33 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
                 cancel.begin_file()
             current = rp
             meter.file(f, sizes[f])
-            sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=put_progress)
-            sent, current = sent + 1, None
-            chmod(sftp, rp, file_mode)
-            if f in mtimes:
+
+            def send_one(sftp):
+                sftp.put(os.path.join(tmp, *f.split("/")), rp, callback=put_progress)
+                chmod(sftp, rp, file_mode)
+                if f not in mtimes:
+                    return None
                 try:
                     sftp.utime(rp, (int(mtimes[f]), int(mtimes[f])))
-                    dated += 1
                 except Exception as e:
-                    undated, date_error = undated + 1, date_error or e
+                    if is_session_dead(e):
+                        raise
+                    return e
+                return True
+            result = resilient(send_one)
+            sent, current = sent + 1, None
+            if result is True:
+                dated += 1
             else:
-                undated += 1
+                undated, date_error = undated + 1, date_error or result
             meter.file_done()
             # plik (z uprawnieniami i datą) jest kompletny - teraz można spełnić prośbę o przerwanie
             if cancel and cancel.end_file() and i < len(files):
                 cancel.cancel()
                 cancel.check()
         check_cancel(cancel)  # chmod/utime ostatniego pliku mógł zostać przerwany
-        sftp.close()
+        if link["sftp"] is not None:
+            link["sftp"].close()
         log(f"Próba ustawienia uprawnień zakończona (pliki {file_mode}, katalogi {dir_mode}).")
         if dated:
             log(f"Zachowano daty modyfikacji plików źródłowych: {dated}.")
@@ -1149,6 +1202,9 @@ def upload_via_sftp(conn, archive, remote_dir, files, dirs, dir_mode, file_mode,
             log(f"Wysłano w całości {sent} z {len(files)} plików.")
             if current:
                 log(f"Uwaga - ten plik mógł zostać wysłany tylko częściowo: {current}")
+        elif current:
+            log(f"Uwaga - wysłano w całości {sent} z {len(files)} plików; przerwało na: {current}. "
+                "Tryb „tylko zmienione pliki” dośle resztę.")
         raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

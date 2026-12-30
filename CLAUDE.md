@@ -138,11 +138,11 @@ Pliki `.bat` trzymaj z CRLF; `README.md` zapisuj jako UTF-8 (nie UTF-16 z PowerS
 
 ## Stan projektu
 
-Wersja **1.20** (eksport/import konfiguracji z opcjonalnymi zaszyfrowanymi hasłami, niesprawdzony w GUI; 1.18: postęp plików na przycisku, niesprawdzony w GUI; tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
+Wersja **1.21** (1.21: ponowne łączenie po zerwaniu sesji przy wysyłaniu pojedynczych plików, niesprawdzone na prawdziwym serwerze; 1.20: eksport/import konfiguracji z opcjonalnymi zaszyfrowanymi hasłami, niesprawdzony w GUI; 1.18: postęp plików na przycisku, niesprawdzony w GUI; tryb „tylko zmienione pliki”, niesprawdzony na prawdziwym serwerze). Przerywanie transferu sprawdzone przez użytkownika. Działa: SFTP/FTP/FTPS, klucz SSH, konfiguracje, instalator Inno Setup, aktualizacje z GitHub Releases,
 okno „O programie” (ⓘ) z linkami (ironhawk.pl, buycoffee.to/ironhawk), przycisk kawy w oknach O programie/Pomoc/Aktualizacje,
 dwuetapowe kliknięcie po zakończonym transferze (1. klik = powrót do „TRANSFERUJ”, bez hasła; 2. klik = transfer).
 Niesprawdzone (brak Tk/Windowsa w środowisku Claude): wygląd okien, build instalatora, realna aktualizacja, FTPS na prawdziwym serwerze, iqhs.pl.
-Do zrobienia przez użytkownika: `build_installer.bat` + wydanie `v1.20` na GitHubie.
+Wydanie `v1.21` opublikowane na GitHubie. Skrócone podsumowanie: `PODSUMOWANIE.md`.
 
 ## Lista do zrobienia (następny: punkt 3)
 
